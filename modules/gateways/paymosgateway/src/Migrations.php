@@ -8,11 +8,33 @@ final class Migrations
 {
     public const INVOICES_TABLE = 'mod_paymos_invoices';
     public const EVENTS_TABLE = 'mod_paymos_events';
+    public const SCHEMA_VERSION_SETTING = 'paymosgateway_schema_version';
+    public const SCHEMA_VERSION = '3';
+
+    /** @var bool */
+    private static $ensured = false;
+
+    public static function resetForTests()
+    {
+        self::$ensured = false;
+    }
 
     public static function ensure()
     {
-        if (!class_exists('\\WHMCS\\Database\\Capsule')) {
+        if (self::$ensured) {
             return;
+        }
+        if (!class_exists('\\WHMCS\\Database\\Capsule') || !method_exists('\\WHMCS\\Database\\Capsule', 'schema')) {
+            return;
+        }
+
+        try {
+            if (self::readSchemaVersion() === self::SCHEMA_VERSION) {
+                self::$ensured = true;
+                return;
+            }
+        } catch (\Throwable $e) {
+            // Fall through to full schema inspection when tblconfiguration cannot be queried.
         }
 
         $schema = \WHMCS\Database\Capsule::schema();
@@ -71,9 +93,75 @@ final class Migrations
                     $table->string('owner_token', 32)->default('');
                 });
             } catch (\Throwable $e) {
-                // An installation whose ALTER failed keeps working until the
-                // next request retries it; expired rows still age out by TTL.
+                if (function_exists('logTransaction')) {
+                    try {
+                        logTransaction(
+                            'paymosgateway',
+                            array('error' => $e->getMessage()),
+                            'Schema migration warning: mod_paymos_events.owner_token'
+                        );
+                    } catch (\Throwable $logError) {
+                        // Never block request handling on secondary logging error.
+                    }
+                }
+                // Do not mark schema version as current so the next request retries the ALTER.
+                return;
             }
+        }
+
+        self::writeSchemaVersion();
+        self::$ensured = true;
+    }
+
+    private static function readSchemaVersion(): string
+    {
+        if (!method_exists('\\WHMCS\\Database\\Capsule', 'table')) {
+            return '';
+        }
+        $query = \WHMCS\Database\Capsule::table('tblconfiguration')
+            ->where('setting', self::SCHEMA_VERSION_SETTING);
+        if (is_object($query) && method_exists($query, 'value')) {
+            $value = $query->value('value');
+            return is_scalar($value) ? trim((string) $value) : '';
+        }
+        if (is_object($query) && method_exists($query, 'first')) {
+            $row = $query->first();
+            if (is_object($row) && isset($row->value) && is_scalar($row->value)) {
+                return trim((string) $row->value);
+            }
+            if (is_array($row) && isset($row['value']) && is_scalar($row['value'])) {
+                return trim((string) $row['value']);
+            }
+        }
+        return '';
+    }
+
+    private static function writeSchemaVersion()
+    {
+        if (!method_exists('\\WHMCS\\Database\\Capsule', 'table')) {
+            return;
+        }
+        try {
+            $table = \WHMCS\Database\Capsule::table('tblconfiguration');
+            if (is_object($table) && method_exists($table, 'updateOrInsert')) {
+                $table->updateOrInsert(
+                    array('setting' => self::SCHEMA_VERSION_SETTING),
+                    array('value' => self::SCHEMA_VERSION)
+                );
+                return;
+            }
+            if (is_object($table) && method_exists($table, 'where')) {
+                $affected = $table->where('setting', self::SCHEMA_VERSION_SETTING)
+                    ->update(array('value' => self::SCHEMA_VERSION));
+                if ((int) $affected === 0) {
+                    \WHMCS\Database\Capsule::table('tblconfiguration')->insert(array(
+                        'setting' => self::SCHEMA_VERSION_SETTING,
+                        'value' => self::SCHEMA_VERSION,
+                    ));
+                }
+            }
+        } catch (\Throwable $e) {
+            // Non-fatal: the next process can re-verify schema if marker write failed.
         }
     }
 }

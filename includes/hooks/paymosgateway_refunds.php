@@ -6,7 +6,11 @@ if (!defined('WHMCS')) {
     die('This file cannot be accessed directly');
 }
 
-require_once dirname(__DIR__, 2) . '/modules/gateways/paymosgateway/src/Autoloader.php';
+$paymosAutoloader = dirname(__DIR__, 2) . '/modules/gateways/paymosgateway/src/Autoloader.php';
+if (!is_file($paymosAutoloader)) {
+    return;
+}
+require_once $paymosAutoloader;
 \PaymosWhmcs\Autoloader::register();
 \PaymosWhmcs\RefundWriteGuard::register();
 
@@ -43,13 +47,27 @@ function paymosgateway_refund_action(array $input)
         'projection_state' => $intent->projectionState());
 }
 
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['paymos_refund_action'])) {
+if (defined('ADMINAREA') && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['paymos_refund_action'])) {
     header('Content-Type: application/json');
+    header('X-Content-Type-Options: nosniff');
     try {
         echo json_encode(paymosgateway_refund_action($_POST));
     } catch (\Throwable $error) {
-        http_response_code(409);
-        $reason = $error->getMessage();
+        $reason = \PaymosWhmcs\RefundAdapter::publicReason($error);
+        if ($reason === 'refund_admin_access_denied') {
+            http_response_code(403);
+        } elseif ($reason === 'refund_internal_error') {
+            http_response_code(500);
+            if (function_exists('logTransaction')) {
+                try {
+                    logTransaction('paymosgateway', array('error' => $error->getMessage()), 'Refund action internal error');
+                } catch (\Throwable $logError) {
+                    // Never break JSON error response on logging failure.
+                }
+            }
+        } else {
+            http_response_code(409);
+        }
         $lang = \PaymosWhmcs\Translation::adminLanguageParams();
         $message = \PaymosWhmcs\Translation::text('refund_failed', $lang);
         if ($reason === 'refund_reconnect_required') {
@@ -78,14 +96,29 @@ if (function_exists('add_hook')) {
             if (!is_array($params) || empty($params['type'])) {
                 return '';
             }
-            \PaymosWhmcs\Migrations::ensure();
+            $csrfToken = '';
+            if (is_array($vars)) {
+                if (isset($vars['csrfToken']) && is_scalar($vars['csrfToken']) && trim((string) $vars['csrfToken']) !== '') {
+                    $csrfToken = trim((string) $vars['csrfToken']);
+                } elseif (isset($vars['token']) && is_scalar($vars['token']) && trim((string) $vars['token']) !== '') {
+                    $csrfToken = trim((string) $vars['token']);
+                }
+            }
+            if ($csrfToken === '' && function_exists('generate_token')) {
+                $generatedToken = generate_token('plain');
+                if (is_scalar($generatedToken)) {
+                    $csrfToken = trim((string) $generatedToken);
+                }
+            }
             $store = new \PaymosWhmcs\RefundIntentStore();
-            $store->install();
-            $html = (new \PaymosWhmcs\RefundAdapter($params, $store, null, null, null, $authorize))->panel((int) $vars['invoiceid']);
-            // The native gateway entry needs the same durable full token.
+            $html = (new \PaymosWhmcs\RefundAdapter($params, $store, null, null, null, $authorize))->panel((int) $vars['invoiceid'], $csrfToken);
+            // The native gateway refund POST form needs the same durable full token.
             return $html . '<script>jQuery(function($){var token=$("#paymos-refunds .paymos-refund[data-mode=full]").attr("data-token");'
                 . 'if(!token)return;'
-                . 'function bind(form){var input=$(form).find("input[name=paymos_refund_token]");'
+                . 'function isRefundForm(form){var f=$(form);if((f.attr("method")||"").toLowerCase()!=="post")return false;'
+                . 'var action=(f.attr("action")||"").toLowerCase();'
+                . 'return action.indexOf("refund")!==-1||f.find("select[name=transid],input[name=transid],select[name=refundtype],input[name=refundtype],input[name=sub][value=refund]").length>0;}'
+                . 'function bind(form){if(!isRefundForm(form))return;var input=$(form).find("input[name=paymos_refund_token]");'
                 . 'if(!input.length)input=$("<input>",{type:"hidden",name:"paymos_refund_token"}).appendTo(form);input.val(token);}'
                 . '$("form").each(function(){bind(this);});$(document).on("submit","form",function(){bind(this);});});</script>';
         } catch (\Throwable $error) {

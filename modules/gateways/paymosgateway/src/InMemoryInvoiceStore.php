@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PaymosWhmcs;
 
+use Paymos\Plugin\StatusMapper;
+
 final class InMemoryInvoiceStore implements InvoiceStoreInterface
 {
     /** @var array<string, array<string, mixed>> */
@@ -44,8 +46,23 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
     public function save(array $row)
     {
         $row = $this->normalize($row);
-        $this->rowsByExternalOrderId[$row['external_order_id']] = $row;
-        $this->externalOrderIdByWhmcsInvoiceId[(int) $row['whmcs_invoice_id']] = $row['external_order_id'];
+        $key = $row['external_order_id'];
+        if (isset($this->rowsByExternalOrderId[$key])) {
+            $existing = $this->rowsByExternalOrderId[$key];
+            $existingStatus = isset($existing['status']) ? (string) $existing['status'] : '';
+            if ((string) $row['status'] === GatewayLink::STATUS_CREATING && $existingStatus !== GatewayLink::STATUS_CREATING) {
+                return;
+            }
+            if (StatusMapper::isFinalStatus($existingStatus) && !StatusMapper::isFinalStatus((string) $row['status'])) {
+                if (array_key_exists('paid_late_noted', $row)) {
+                    $existing['paid_late_noted'] = $row['paid_late_noted'];
+                    $this->rowsByExternalOrderId[$key] = $existing;
+                }
+                return;
+            }
+        }
+        $this->rowsByExternalOrderId[$key] = $row;
+        $this->externalOrderIdByWhmcsInvoiceId[(int) $row['whmcs_invoice_id']] = $key;
     }
 
     public function updateStatus($paymosInvoiceId, $status)
@@ -64,7 +81,7 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
         $rows = array_values($this->rowsByExternalOrderId);
         $result = array();
         foreach ($rows as $row) {
-            if (in_array((string) $row['status'], InvoiceStore::closedStatuses(), true)) {
+            if (in_array((string) $row['status'], InvoiceStore::nonReconcilableStatuses(), true)) {
                 continue;
             }
 

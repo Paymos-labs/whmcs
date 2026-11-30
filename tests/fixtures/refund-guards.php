@@ -42,7 +42,12 @@ namespace {
 
     final class RefundGuardSchema
     {
-        public function hasTable($table) { return isset(RefundGuardTables::$rows[$table]); }
+        public static $hasTableCalls = array();
+        public function hasTable($table)
+        {
+            self::$hasTableCalls[$table] = (self::$hasTableCalls[$table] ?? 0) + 1;
+            return isset(RefundGuardTables::$rows[$table]);
+        }
     }
 
     abstract class RefundGuardModel
@@ -290,6 +295,57 @@ namespace {
     Transaction::load(2)->set('description', 'Full refund through Paymos')->save();
     assertSameValue(2, count(RefundGuardTables::$rows['tblaccounts']), 'nonfinancial edits do not duplicate or reject an existing refund.');
     refund_guard_denied($operations['outgoing transaction'], 'adapter does not leave a reusable grant');
+
+    // Bug #7: empty/whitespace amountout is normalized to '0' (allowed for incoming payments),
+    // while whitespace-prefixed negative amountin (' -10') and non-numeric amountin ('abc') are denied.
+    refund_guard_reset();
+    $beforeTxCount = count(RefundGuardTables::$rows['tblaccounts']);
+    (new Transaction(refund_guard_transaction(array('amountin' => '5.00', 'amountout' => ''))))->save();
+    (new Transaction(refund_guard_transaction(array('amountin' => '5.00', 'amountout' => '   '))))->save();
+    assertSameValue($beforeTxCount + 2, count(RefundGuardTables::$rows['tblaccounts']), 'empty/whitespace amountout must be normalized to 0 on incoming payment.');
+    refund_guard_denied(static function () {
+        (new Transaction(refund_guard_transaction(array('amountin' => ' -10', 'amountout' => '0'))))->save();
+    }, 'whitespace-prefixed negative amountin must be denied');
+    refund_guard_denied(static function () {
+        (new Transaction(refund_guard_transaction(array('amountin' => 'abc', 'amountout' => '0'))))->save();
+    }, 'non-numeric amountin must be denied');
+
+    // Bug #8: Unpaid invoice with partial Paymos payment ($40 of $100) must allow another gateway
+    // to settle Unpaid -> Paid, and hasTable(mod_paymos_invoices) is cached per request.
+    refund_guard_reset('gateway');
+    RefundGuardTables::$rows['tblinvoices'][42]['status'] = 'Unpaid';
+    RefundGuardTables::$rows['tblinvoices'][42]['total'] = '100.00';
+    RefundGuardTables::$rows['tblaccounts'] = array(
+        1 => array('id' => 1, 'invoiceid' => 42, 'userid' => 77, 'gateway' => 'paymosgateway', 'transid' => 'paymos_inv_partial', 'amountin' => '40.00', 'amountout' => '0.00'),
+    );
+    RefundGuardTables::$rows['mod_paymos_invoices'][0]['status'] = 'paid';
+    (new Transaction(array('invoiceid' => 42, 'userid' => 77, 'gateway' => 'stripe', 'transid' => 'ch_stripe_60', 'amountin' => '60.00', 'amountout' => '')))->save();
+    Invoice::load(42)->set('status', 'Paid')->save();
+    assertSameValue('Paid', RefundGuardTables::$rows['tblinvoices'][42]['status'], 'Unpaid -> Paid settlement by another gateway on a partial-Paymos invoice must succeed.');
+
+    RefundWriteGuard::resetCacheForTests();
+    RefundGuardSchema::$hasTableCalls = array();
+    refund_guard_reset('mapping');
+    for ($i = 0; $i < 3; $i++) {
+        refund_guard_denied($operations['refunded invoice'], 'mapping guard iteration ' . $i);
+    }
+    assertSameValue(1, RefundGuardSchema::$hasTableCalls[\PaymosWhmcs\Migrations::INVOICES_TABLE] ?? 0, 'hasTable(mod_paymos_invoices) must be cached per request.');
+
+    // Bug #1: Deactivated paymosgateway without open refund intents must not block writes;
+    // deactivated paymosgateway WITH an open refund intent must keep enforcing until resolved.
+    RefundWriteGuard::resetCacheForTests();
+    refund_guard_reset('gateway');
+    RefundGuardTables::$rows['tblpaymentgateways'] = array(); // paymosgateway deactivated
+    Invoice::load(42)->set('status', 'Cancelled')->save();
+    assertSameValue('Cancelled', RefundGuardTables::$rows['tblinvoices'][42]['status'], 'Deactivated gateway with no open refund intents must not block invoice edits.');
+
+    RefundWriteGuard::resetCacheForTests();
+    refund_guard_reset('gateway');
+    RefundGuardTables::$rows['tblpaymentgateways'] = array(); // paymosgateway still deactivated
+    RefundGuardTables::$rows[\PaymosWhmcs\RefundIntentStore::TABLE] = array(
+        array('payload' => json_encode(array('cash_state' => 'processing', 'projection_state' => 'none'))),
+    );
+    refund_guard_denied($operations['refunded invoice'], 'Deactivated gateway with open refund intent must stay protected');
 
     echo 'OK refund model guards' . PHP_EOL;
 }

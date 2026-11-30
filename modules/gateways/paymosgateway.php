@@ -38,6 +38,19 @@ function paymosgateway_link($params)
 function paymosgateway_refund($params)
 {
     try {
+        \PaymosWhmcs\RefundAdapter::authorizeAdmin();
+    } catch (\Throwable $error) {
+        $lang = \PaymosWhmcs\Translation::adminLanguageParams();
+        return array(
+            'status' => 'error',
+            'rawdata' => array(
+                'message' => \PaymosWhmcs\Translation::text('refund_failed', $lang),
+                'reason' => $error->getMessage(),
+            ),
+        );
+    }
+
+    try {
         \PaymosWhmcs\Migrations::ensure();
         (new \PaymosWhmcs\RefundIntentStore())->install();
         return (new \PaymosWhmcs\RefundAdapter($params))->nativeRefund($params);

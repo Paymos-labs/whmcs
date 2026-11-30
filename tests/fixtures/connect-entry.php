@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 define('WHMCS', true);
+define('ADMINAREA', true);
+$_SERVER['REQUEST_METHOD'] = 'POST';
 $_SESSION['adminid'] = 42;
 $_POST['paymos_connect_action'] = $argv[1] ?? 'start';
 

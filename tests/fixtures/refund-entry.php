@@ -104,7 +104,8 @@ namespace {
 
     final class RefundExistingSchema
     {
-        public function hasTable($table) { return true; }
+        public static $calls = 0;
+        public function hasTable($table) { self::$calls++; return true; }
         public function hasColumn($table, $column) { return true; }
     }
 
@@ -294,11 +295,16 @@ namespace {
         assertSameValue(2, refund_entry_post_count($f), 'callback and cron do not initiate another refund.');
     } elseif ($scenario === 'admin') {
         $panel = $GLOBALS['refund_hooks']['AdminInvoicesControlsOutput'][1];
-        $vars = array('paymentmethod' => 'paymosgateway', 'invoiceid' => 42);
+        $vars = array('paymentmethod' => 'paymosgateway', 'invoiceid' => 42, 'csrfToken' => 'whmcs_csrf_91');
         $GLOBALS['refund_csrf'] = false;
+        \PaymosWhmcs\Migrations::resetForTests();
+        RefundExistingSchema::$calls = 0;
         $html = $panel($vars);
+        assertSameValue(0, RefundExistingSchema::$calls, 'Read-only panel() GET must not run eager schema/DDL migrations.');
         assertContainsValue('id="paymos-refunds"', $html, 'GET renders the protected panel without a CSRF POST.');
         assertContainsValue('if(!token)return;', $html, 'panel token binder skips undefined token when full button is absent.');
+        assertContainsValue('function isRefundForm(form)', $html, 'panel token binder must scope strictly to native refund POST forms.');
+        assertContainsValue('injectedToken="whmcs_csrf_91"', $html, 'panel must inject server-side csrfToken fallback.');
         assertContainsValue('name:"paymos_refund_token"', $html, 'panel binds a token to native forms.');
         assertContainsValue('data-mode="overpayment"', $html, 'managed overpayment action is present.');
         whmcs_refund_throws(static function () {
@@ -308,8 +314,11 @@ namespace {
         $GLOBALS['refund_csrf'] = true;
         $GLOBALS['refund_permission'] = false;
         assertSameValue('', $panel($vars), 'unauthorized admin cannot see the panel.');
+        \PaymosWhmcs\Migrations::resetForTests();
+        RefundExistingSchema::$calls = 0;
         $result = paymosgateway_refund(array('invoiceid' => 42, 'request_token' => PaymosWhmcs\RefundIntentStore::uuid()));
         assertSameValue('refund_admin_access_denied', $result['rawdata']['reason'], 'native entry checks refund permission.');
+        assertSameValue(0, RefundExistingSchema::$calls, 'unauthorized paymosgateway_refund() must fail BEFORE DDL migrations.');
         assertSameValue(0, count($f->server->requests), 'denied admin requests perform no HTTP.');
         assertSameValue(0, count($f->db->intents), 'denied admin requests do not persist intents.');
     } elseif ($scenario === 'gatewayfunctions') {

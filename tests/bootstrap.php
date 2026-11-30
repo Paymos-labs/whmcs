@@ -187,6 +187,15 @@ function paymos_whmcs_reset_test_state()
     if (class_exists('PaymosWhmcs\\Config') && method_exists('PaymosWhmcs\\Config', 'resetForTests')) {
         PaymosWhmcs\Config::resetForTests();
     }
+    if (class_exists('PaymosWhmcs\\Migrations') && method_exists('PaymosWhmcs\\Migrations', 'resetForTests')) {
+        PaymosWhmcs\Migrations::resetForTests();
+    }
+    if (class_exists('PaymosWhmcs\\RefundIntentStore') && method_exists('PaymosWhmcs\\RefundIntentStore', 'resetInstallCacheForTests')) {
+        PaymosWhmcs\RefundIntentStore::resetInstallCacheForTests();
+    }
+    if (class_exists('PaymosWhmcs\\RefundWriteGuard') && method_exists('PaymosWhmcs\\RefundWriteGuard', 'resetCacheForTests')) {
+        PaymosWhmcs\RefundWriteGuard::resetCacheForTests();
+    }
     // EventStoreTest defines a fake WHMCS\Database\Capsule for the whole run;
     // its table state must not leak between tests.
     if (class_exists('FakeWhmcsCapsuleState')) {
@@ -224,6 +233,8 @@ function whmcs_invoice_event($eventId, $eventType, $status, array $overrides = a
 final class FakeWhmcsAdapter implements PaymosWhmcs\WhmcsAdapterInterface
 {
     public $lockError = null;
+    public $lockOwned = true;
+    public $lockAcquisitions = 0;
     public $beforePayment = null;
     private $lockedInvoices = array();
 
@@ -236,10 +247,18 @@ final class FakeWhmcsAdapter implements PaymosWhmcs\WhmcsAdapterInterface
             throw new RuntimeException('Invoice payment is in progress.');
         }
         $this->lockedInvoices[$invoiceId] = true;
+        $this->lockAcquisitions++;
         try {
             return $action();
         } finally {
             unset($this->lockedInvoices[$invoiceId]);
+        }
+    }
+
+    public function assertInvoiceLockOwned($invoiceId)
+    {
+        if (!$this->lockOwned || !isset($this->lockedInvoices[(int) $invoiceId])) {
+            throw new PaymosWhmcs\InfrastructureException('WHMCS invoice lock was lost before payment recording.');
         }
     }
 

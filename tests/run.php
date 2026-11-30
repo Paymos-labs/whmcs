@@ -11,23 +11,42 @@ $_iter = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(
     $_srcRoot,
     FilesystemIterator::SKIP_DOTS
 ));
+$_lintFiles = array();
 $_files = array();
 foreach ($_iter as $_f) {
     if (!$_f->isFile() || $_f->getExtension() !== 'php') {
         continue;
     }
     $_rel = str_replace(DIRECTORY_SEPARATOR, '/', substr($_f->getPathname(), strlen($_srcRoot)));
+    if (preg_match('!(^|/)(vendor|node_modules|\.github)(/|$)!', $_rel)) {
+        continue;
+    }
+    // Syntax-lint EVERY PHP file in the plugin (including callback/paymosgateway.php and tests).
+    $_lintFiles[] = $_f->getPathname();
     // uninstall.php is executed by WordPress alone, guarded by an exit.
-    if (preg_match('!(^|/)(tests?|vendor|node_modules|\.github)(/|$)!', $_rel)
+    if (preg_match('!(^|/)(tests?)(/|$)!', $_rel)
         || basename($_rel) === 'uninstall.php'
         // The WHMCS callback entry requires WHMCS's own init.php, which exists
-        // only inside a running platform; its logic lives in src/, which IS compiled.
+        // only inside a running platform; it is syntax-linted above and exercised
+        // end-to-end in its own isolated subprocess fixture.
         || $_rel === 'modules/gateways/callback/paymosgateway.php') {
         continue;
     }
     $_files[] = $_f->getPathname();
 }
+sort($_lintFiles);
 sort($_files);
+
+foreach ($_lintFiles as $_lintFile) {
+    $_lintOut = array();
+    $_lintCode = 0;
+    exec(escapeshellarg(PHP_BINARY) . ' -l ' . escapeshellarg($_lintFile) . ' 2>&1', $_lintOut, $_lintCode);
+    if ($_lintCode !== 0) {
+        fwrite(STDERR, "PHP lint failed for {$_lintFile}:\n" . implode(PHP_EOL, $_lintOut) . PHP_EOL);
+        exit(1);
+    }
+}
+unset($_lintFiles, $_lintFile, $_lintOut, $_lintCode);
 
 // Constants the harness itself pre-defined may be re-defined by the plugin's
 // entry file (the platform loads that file FIRST in production). Tolerate
@@ -60,6 +79,7 @@ require __DIR__ . '/CrashRecoveryTest.php';
 require __DIR__ . '/ReconcilerTest.php';
 require __DIR__ . '/RefundAdapterTest.php';
 require __DIR__ . '/RefundWriteGuardTest.php';
+require __DIR__ . '/CallbackEntryTest.php';
 
 $count = 0;
 

@@ -6,6 +6,52 @@ namespace PaymosWhmcs;
 
 final class WhmcsAdapter implements WhmcsAdapterInterface
 {
+    /** @var array<int, array{pdo: object, name: string}> */
+    private $activeLocks = array();
+
+    /**
+     * Build a MySQL named lock key (<= 64 chars) namespaced by the current DB
+     * name so multiple WHMCS databases sharing one MySQL server never collide.
+     *
+     * @param object|null $pdo
+     * @param int|string  $invoiceId
+     */
+    public static function invoiceLockName($pdo, $invoiceId): string
+    {
+        $dbName = '';
+        if (is_object($pdo)) {
+            try {
+                if (method_exists($pdo, 'query')) {
+                    $stmt = $pdo->query('SELECT DATABASE()');
+                    if ($stmt !== false && $stmt !== null) {
+                        $value = $stmt->fetchColumn();
+                        if (is_scalar($value)) {
+                            $dbName = trim((string) $value);
+                        }
+                    }
+                } elseif (method_exists($pdo, 'prepare')) {
+                    $stmt = $pdo->prepare('SELECT DATABASE()');
+                    if ($stmt && $stmt->execute(array())) {
+                        $value = $stmt->fetchColumn();
+                        if (is_scalar($value)) {
+                            $dbName = trim((string) $value);
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                $dbName = '';
+            }
+        }
+
+        $scope = substr(hash('sha256', $dbName), 0, 16);
+        $key = 'paymos-whmcs:' . $scope . ':' . (int) $invoiceId;
+        if (strlen($key) > 64) {
+            $key = 'paymos-whmcs:' . substr(hash('sha256', $dbName . ':' . (int) $invoiceId), 0, 48);
+        }
+
+        return $key;
+    }
+
     public function withInvoiceLock($invoiceId, callable $action)
     {
         if (!class_exists('\\WHMCS\\Database\\Capsule')) {
@@ -14,7 +60,8 @@ final class WhmcsAdapter implements WhmcsAdapterInterface
         // Named locks belong to one MySQL session. Always use the same writer
         // PDO, including on WHMCS installations with read replicas configured.
         $pdo = \WHMCS\Database\Capsule::connection()->getPdo();
-        $name = 'paymos-whmcs-invoice:' . (int) $invoiceId;
+        $invoiceId = (int) $invoiceId;
+        $name = self::invoiceLockName($pdo, $invoiceId);
         $acquire = $pdo->prepare('SELECT GET_LOCK(?, 10)');
         $acquire->execute(array($name));
         $acquired = $acquire->fetchColumn();
@@ -24,11 +71,30 @@ final class WhmcsAdapter implements WhmcsAdapterInterface
         if ((int) $acquired !== 1) {
             throw new InvoiceBusyException('WHMCS invoice payment is being processed; retry later.');
         }
+        $this->activeLocks[$invoiceId] = array('pdo' => $pdo, 'name' => $name);
         try {
             return $action();
         } finally {
-            $release = $pdo->prepare('SELECT RELEASE_LOCK(?)');
-            $release->execute(array($name));
+            unset($this->activeLocks[$invoiceId]);
+            try {
+                $release = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+                $release->execute(array($name));
+            } catch (\Throwable $releaseError) {
+                // Preserve the original result or failure when releasing the lock fails.
+            }
+        }
+    }
+
+    public function assertInvoiceLockOwned($invoiceId)
+    {
+        $invoiceId = (int) $invoiceId;
+        if (!isset($this->activeLocks[$invoiceId])) {
+            throw new InfrastructureException('WHMCS invoice lock is not held.');
+        }
+        $entry = $this->activeLocks[$invoiceId];
+        $check = $entry['pdo']->prepare('SELECT IS_USED_LOCK(?) = CONNECTION_ID()');
+        if (!$check || !$check->execute(array($entry['name'])) || (int) $check->fetchColumn() !== 1) {
+            throw new InfrastructureException('WHMCS invoice lock was lost before payment recording.');
         }
     }
 

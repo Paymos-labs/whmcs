@@ -372,3 +372,54 @@ function test_whmcs_connect_footer_targets_paymos_form_and_resolves_csrf_token()
     assertSameValue(0, $status, $joined);
     assertContainsValue('OK connect-footer', $joined, 'Connect footer fixture must verify #configpaymosgatewayForm targeting and CSRF resolution.');
 }
+
+function test_whmcs_autoloader_register_is_idempotent()
+{
+    \PaymosWhmcs\Autoloader::register();
+    $countAfterFirst = count(spl_autoload_functions() ?: array());
+    \PaymosWhmcs\Autoloader::register();
+    \PaymosWhmcs\Autoloader::register();
+    $countAfterRepeats = count(spl_autoload_functions() ?: array());
+
+    assertSameValue($countAfterFirst, $countAfterRepeats, 'Autoloader::register() must be idempotent and never stack duplicate closures.');
+}
+
+function test_whmcs_config_retries_after_transient_credential_load_error_without_leaking_secrets()
+{
+    $hadHash = isset($GLOBALS['cc_encryption_hash']);
+    $previousHash = $hadHash ? $GLOBALS['cc_encryption_hash'] : null;
+
+    try {
+        Config::resetForTests();
+        FakeWhmcsCapsuleState::reset();
+        $GLOBALS['cc_encryption_hash'] = 'transient-test-secret-key';
+        \PaymosWhmcs\CredentialStore::saveCredentials(array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => 'pk_test_retry',
+                'api_secret' => 'sk_test_retry',
+                'project_id' => 'prj_retry',
+                'webhook_secret' => 'whsec_retry',
+            ),
+        ));
+
+        // Simulate transient missing encryption hash on first load.
+        unset($GLOBALS['cc_encryption_hash']);
+        $disconnected = Config::moduleConfig();
+        assertContainsValue('Not connected', $disconnected['generatedConfig']['Value'], 'Transient load error degrades gracefully to disconnected.');
+
+        // Restore encryption hash WITHOUT calling Config::resetForTests(): must retry and succeed.
+        $GLOBALS['cc_encryption_hash'] = 'transient-test-secret-key';
+        $config = Config::fromParams(array('mode' => 'sandbox'));
+        assertSameValue('pk_test_retry', $config->apiKey('sandbox'), 'Config::generated() must not permanently cache empty credentials on transient load errors.');
+        assertSameValue('prj_retry', $config->projectId('sandbox'), 'Recovered credentials must be available after transient error clears.');
+    } finally {
+        if ($hadHash) {
+            $GLOBALS['cc_encryption_hash'] = $previousHash;
+        } else {
+            unset($GLOBALS['cc_encryption_hash']);
+        }
+        Config::resetForTests();
+        FakeWhmcsCapsuleState::reset();
+    }
+}

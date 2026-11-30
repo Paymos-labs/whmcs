@@ -16,12 +16,80 @@ use Paymos\Webhook\WebhookEvent;
 
 final class RefundAdapter implements NativeRefundProjectorInterface
 {
+    public const MAX_INTENTS_PER_RUN = 100;
+    private const MAX_SCAN_PAGES = 10;
+
+    /** @var array<int, string> */
+    private const PUBLIC_REASONS = array(
+        'refund_action_invalid',
+        'refund_admin_access_denied',
+        'refund_binding_conflict',
+        'refund_callback_scope_conflict',
+        'refund_callback_scope_missing',
+        'refund_candidate_invalid',
+        'refund_cash_only_input',
+        'refund_commit_unknown',
+        'refund_completion_required',
+        'refund_denied',
+        'refund_durable_token_required',
+        'refund_environment_invalid',
+        'refund_failed',
+        'refund_identity_ambiguous',
+        'refund_installation_missing',
+        'refund_intent_missing',
+        'refund_invoice_scope_conflict',
+        'refund_lock_scope_conflict',
+        'refund_managed_input_only',
+        'refund_mode_unavailable',
+        'refund_module_inactive',
+        'refund_native_api_unavailable',
+        'refund_native_draft_changed',
+        'refund_native_marker_ambiguous',
+        'refund_native_marker_conflict',
+        'refund_native_precision_invalid',
+        'refund_native_projection_failed',
+        'refund_native_response_unknown',
+        'refund_native_status_not_refunded',
+        'refund_native_status_unknown',
+        'refund_not_eligible',
+        'refund_observation_conflict',
+        'refund_original_full_paid_required',
+        'refund_original_payment_ambiguous',
+        'refund_partial_or_changed_payment',
+        'refund_payment_busy',
+        'refund_payment_has_unresolved_intent',
+        'refund_payment_key_invalid',
+        'refund_payment_lock_lost',
+        'refund_payment_mapping_conflict',
+        'refund_payment_mapping_missing',
+        'refund_preflight_unavailable',
+        'refund_projection_conflict',
+        'refund_read_unavailable',
+        'refund_reconnect_capability_unavailable',
+        'refund_reconnect_required',
+        'refund_request_conflict',
+        'refund_schema_transaction_conflict',
+        'refund_transactional_table_required',
+        'refund_unbound_pending',
+        'refund_unbound_review',
+        'refund_unresolved_over_24h',
+    );
+
     private $store;
     private $params;
     private $clientFactory;
     private $native;
     private $configProvider;
     private $authorize;
+
+    public static function publicReason(\Throwable $error): string
+    {
+        $reason = trim($error->getMessage());
+        if (in_array($reason, self::PUBLIC_REASONS, true)) {
+            return $reason;
+        }
+        return 'refund_internal_error';
+    }
 
     public function __construct(array $params, ?RefundIntentStore $store = null, ?callable $clientFactory = null,
         ?callable $native = null, ?callable $configProvider = null, ?callable $authorize = null)
@@ -231,7 +299,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if ((string) $row['invoiceid'] !== $intent->paymentKey() || (string) $row['userid'] !== $draft['client_id']
             || $row['gateway'] !== 'paymosgateway' || !AmountGuard::amountsEqual((string) $row['amountin'], '0')
             || !AmountGuard::amountsEqual((string) $row['amountout'], $draft['amount_decimal'])
-            || $snapshot['currency'] !== $draft['currency'] || (string) $snapshot['invoice']['userid'] !== $draft['client_id']
+            || strtoupper(trim((string) $snapshot['currency'])) !== strtoupper(trim((string) $draft['currency']))
+            || (string) $snapshot['invoice']['userid'] !== $draft['client_id']
             || !AmountGuard::amountsEqual((string) $snapshot['invoice']['total'], $draft['amount_decimal'])
             || !AmountGuard::amountsEqual((string) $snapshot['invoice']['credit'], '0')
             || ($accountCount !== 2 && $accountCount !== 3)
@@ -371,15 +440,50 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $this->reconcile($intent->operationId());
     }
 
-    public function run(?int $now = null): int
+    public function run(?int $now = null, int $budget = self::MAX_INTENTS_PER_RUN): int
     {
         $now = $now === null ? time() : $now;
-        $page = $this->store->listDue(new \DateTimeImmutable('@' . $now), 100, null);
+        $budget = max(1, $budget);
+        $at = new \DateTimeImmutable('@' . $now);
+
+        $active = array();
+        $historical = array();
+        $cursor = null;
+        $pages = 0;
+        do {
+            $page = $this->store->listDue($at, 100, $cursor);
+            $items = $page->items();
+            foreach ($items as $intent) {
+                $isActive = !in_array($intent->cashState(), array(
+                    RefundStates::COMPLETED,
+                    RefundStates::FAILED,
+                    RefundStates::CANCELLED,
+                    RefundStates::REVIEW,
+                ), true) || ($intent->cashState() === RefundStates::COMPLETED
+                    && $intent->projectionState() !== RefundStates::PROJECTION_APPLIED);
+                if ($isActive) {
+                    $active[] = $intent;
+                } else {
+                    $historical[] = $intent;
+                }
+            }
+            $cursor = $page->nextCursor();
+            $pages++;
+        } while ($cursor !== null && $pages < self::MAX_SCAN_PAGES && count($active) < $budget);
+
+        $batch = array_slice(array_merge($active, $historical), 0, $budget);
         $count = 0;
-        foreach ($page->items() as $intent) {
+        foreach ($batch as $intent) {
             try {
+                if (in_array($intent->cashState(), array(RefundStates::FAILED, RefundStates::CANCELLED), true)
+                    && $intent->projectionState() !== RefundStates::NATIVE_REVIEW) {
+                    // Legacy terminal failed/cancelled rows only need next_check retired in finally.
+                    continue;
+                }
                 if ($intent->cashState() === RefundStates::NOT_SUBMITTED && $intent->projectionState() !== RefundStates::NATIVE_REVIEW) {
-                    $this->coordinator($intent)->submit($intent->operationId());
+                    $this->store->withPaymentLock($intent->paymentKey(), function () use ($intent) {
+                        $this->coordinator($intent)->submit($intent->operationId());
+                    });
                 }
                 $this->reconcile($intent->operationId());
                 $count++;
@@ -396,85 +500,95 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         return $count;
     }
 
-    public function panel(int $invoiceId): string
+    public function panel(int $invoiceId, string $csrfToken = ''): string
     {
         call_user_func($this->authorize);
-        return $this->store->withPaymentLock((string) $invoiceId, function () use ($invoiceId) {
-            $lang = Translation::adminLanguageParams();
-            $title = htmlspecialchars(Translation::text('refund_panel_title', $lang), ENT_QUOTES, 'UTF-8');
-            $html = '<div id="paymos-refunds"><strong>' . $title . '</strong>';
-            $tokens = array('full' => RefundIntentStore::uuid(), 'overpayment' => RefundIntentStore::uuid());
-            $hasCompletedFull = false;
-            $hasCompletedOver = false;
-            $labels = array(
-                htmlspecialchars(Translation::text('refund_label_operation', $lang), ENT_QUOTES, 'UTF-8'),
-                htmlspecialchars(Translation::text('refund_label_type', $lang), ENT_QUOTES, 'UTF-8'),
-                htmlspecialchars(Translation::text('refund_label_cash_status', $lang), ENT_QUOTES, 'UTF-8'),
-                htmlspecialchars(Translation::text('refund_label_whmcs_record', $lang), ENT_QUOTES, 'UTF-8'),
-                htmlspecialchars(Translation::text('refund_label_review_reason', $lang), ENT_QUOTES, 'UTF-8'),
-                htmlspecialchars(Translation::text('refund_label_amount', $lang), ENT_QUOTES, 'UTF-8'),
-            );
-            foreach ($this->store->forPayment((string) $invoiceId) as $intent) {
-                if ($this->store->blocksNewIntent($intent)) {
-                    $tokens[$intent->mode()] = $intent->toArray()['request_token'];
-                }
-                $observation = $intent->observation();
-                // A full refund whose cash completed, or whose WHMCS record went
-                // to review, is not offered again: the invoice can still read
-                // Paid while the WHMCS write awaits manual review.
-                if ($intent->mode() === RefundStates::FULL && ($intent->cashState() === RefundStates::COMPLETED
-                    || ($observation !== null && $observation->status() === 'completed')
-                    || $intent->projectionState() === RefundStates::NATIVE_REVIEW)) {
-                    $hasCompletedFull = true;
-                }
-                if ($intent->mode() === RefundStates::OVERPAYMENT && $intent->cashState() === RefundStates::COMPLETED) {
-                    $hasCompletedOver = true;
-                }
-                $values = array($intent->operationId(), $intent->mode(), $intent->cashState(), $intent->projectionState(),
-                    $intent->toArray()['review_reason'], $observation === null ? '' : $observation->principalDecimal() . ' ' . $observation->currency() . '/' . $observation->network());
-                foreach ($values as $i => $value) {
-                    $html .= '<p>' . $labels[$i] . ': <code>' . htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8') . '</code></p>';
-                }
+        $lang = Translation::adminLanguageParams();
+        $title = htmlspecialchars(Translation::text('refund_panel_title', $lang), ENT_QUOTES, 'UTF-8');
+        $html = '<div id="paymos-refunds"><strong>' . $title . '</strong>';
+        $tokens = array('full' => RefundIntentStore::uuid(), 'overpayment' => RefundIntentStore::uuid());
+        $hasCompletedFull = false;
+        $hasCompletedOver = false;
+        $labels = array(
+            htmlspecialchars(Translation::text('refund_label_operation', $lang), ENT_QUOTES, 'UTF-8'),
+            htmlspecialchars(Translation::text('refund_label_type', $lang), ENT_QUOTES, 'UTF-8'),
+            htmlspecialchars(Translation::text('refund_label_cash_status', $lang), ENT_QUOTES, 'UTF-8'),
+            htmlspecialchars(Translation::text('refund_label_whmcs_record', $lang), ENT_QUOTES, 'UTF-8'),
+            htmlspecialchars(Translation::text('refund_label_review_reason', $lang), ENT_QUOTES, 'UTF-8'),
+            htmlspecialchars(Translation::text('refund_label_amount', $lang), ENT_QUOTES, 'UTF-8'),
+        );
+        foreach ($this->store->forPaymentIfInstalled((string) $invoiceId) as $intent) {
+            if ($this->store->blocksNewIntent($intent)) {
+                $tokens[$intent->mode()] = $intent->toArray()['request_token'];
             }
+            $observation = $intent->observation();
+            // A full refund whose cash completed, or whose WHMCS record went
+            // to review, is not offered again: the invoice can still read
+            // Paid while the WHMCS write awaits manual review.
+            if ($intent->mode() === RefundStates::FULL && ($intent->cashState() === RefundStates::COMPLETED
+                || ($observation !== null && $observation->status() === 'completed')
+                || $intent->projectionState() === RefundStates::NATIVE_REVIEW)) {
+                $hasCompletedFull = true;
+            }
+            if ($intent->mode() === RefundStates::OVERPAYMENT && $intent->cashState() === RefundStates::COMPLETED) {
+                $hasCompletedOver = true;
+            }
+            $values = array($intent->operationId(), $intent->mode(), $intent->cashState(), $intent->projectionState(),
+                $intent->toArray()['review_reason'], $observation === null ? '' : $observation->principalDecimal() . ' ' . $observation->currency() . '/' . $observation->network());
+            foreach ($values as $i => $value) {
+                $html .= '<p>' . $labels[$i] . ': <code>' . htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8') . '</code></p>';
+            }
+        }
+        $snapshot = null;
+        try {
+            $snapshot = $this->nativeCall('snapshot', array('invoiceid' => $invoiceId));
+        } catch (\Throwable $error) {
             $snapshot = null;
-            try {
-                $snapshot = $this->native('snapshot', array('invoiceid' => $invoiceId));
-            } catch (\Throwable $error) {
-                $snapshot = null;
+        }
+        $visibleModes = array();
+        if (is_array($snapshot) && (($snapshot['invoice']['status'] ?? '') === 'Paid') && !$hasCompletedFull) {
+            $visibleModes[] = RefundStates::FULL;
+            if (!$hasCompletedOver && (($snapshot['mapping']['status'] ?? '') === 'paid_over')) {
+                $visibleModes[] = RefundStates::OVERPAYMENT;
             }
-            $visibleModes = array();
-            if (is_array($snapshot) && (($snapshot['invoice']['status'] ?? '') === 'Paid') && !$hasCompletedFull) {
-                $visibleModes[] = RefundStates::FULL;
-                if (!$hasCompletedOver && (($snapshot['mapping']['status'] ?? '') === 'paid_over')) {
-                    $visibleModes[] = RefundStates::OVERPAYMENT;
-                }
+        }
+        foreach ($visibleModes as $mode) {
+            $labelText = $mode === RefundStates::FULL
+                ? Translation::text('refund_button_full', $lang)
+                : Translation::text('refund_button_overpayment', $lang);
+            $label = htmlspecialchars($labelText, ENT_QUOTES, 'UTF-8');
+            $escapedMode = htmlspecialchars((string) $mode, ENT_QUOTES, 'UTF-8');
+            $escapedToken = htmlspecialchars((string) $tokens[$mode], ENT_QUOTES, 'UTF-8');
+            $html .= '<button type="button" class="btn btn-default paymos-refund" data-mode="' . $escapedMode . '" data-token="' . $escapedToken . '">' . $label . '</button>';
+        }
+        $csrfToken = trim($csrfToken);
+        if ($csrfToken === '' && function_exists('generate_token')) {
+            $generated = generate_token('plain');
+            if (is_scalar($generated)) {
+                $csrfToken = trim((string) $generated);
             }
-            foreach ($visibleModes as $mode) {
-                $labelText = $mode === RefundStates::FULL
-                    ? Translation::text('refund_button_full', $lang)
-                    : Translation::text('refund_button_overpayment', $lang);
-                $label = htmlspecialchars($labelText, ENT_QUOTES, 'UTF-8');
-                $html .= '<button type="button" class="btn btn-default paymos-refund" data-mode="' . $mode . '" data-token="' . $tokens[$mode] . '">' . $label . '</button>';
-            }
-            $fallbackError = json_encode(
-                Translation::text('refund_failed', $lang),
-                JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE
-            );
-            if ($fallbackError === false) {
-                $fallbackError = '"Refund request failed."';
-            }
-            return $html . '</div><script>jQuery(function($){var fallback=' . $fallbackError . ';'
-                . '$(".paymos-refund").on("click",function(){var b=$(this);b.prop("disabled",true);'
-                . '$("#paymos-refunds .paymos-refund-error").remove();'
-                . '$.post(location.href,{paymos_refund_action:b.data("mode"),request_token:b.data("token"),invoiceid:' . $invoiceId . ',token:$("input[name=token]").first().val()}'
-                . ').done(function(){location.reload();}).fail(function(xhr){'
-                . 'var data=xhr&&xhr.responseJSON?xhr.responseJSON:null;'
-                . 'if(!data&&xhr&&xhr.responseText){try{data=JSON.parse(xhr.responseText);}catch(e){data=null;}}'
-                . 'var msg=data&&data.message?String(data.message):fallback;'
-                . 'if(data&&data.reason){msg+=" ("+String(data.reason)+")";}'
-                . '$(\'<div class="alert alert-danger paymos-refund-error"></div>\').text(msg).appendTo("#paymos-refunds");'
-                . 'b.prop("disabled",false);});});});</script>';
-        });
+        }
+        $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE;
+        $fallbackError = json_encode(Translation::text('refund_failed', $lang), $jsonFlags);
+        if ($fallbackError === false) {
+            $fallbackError = '"Refund request failed."';
+        }
+        $encodedToken = json_encode($csrfToken, $jsonFlags);
+        if ($encodedToken === false) {
+            $encodedToken = '""';
+        }
+        return $html . '</div><script>jQuery(function($){var fallback=' . $fallbackError . ',injectedToken=' . $encodedToken . ';'
+            . '$(".paymos-refund").on("click",function(){var b=$(this);b.prop("disabled",true);'
+            . '$("#paymos-refunds .paymos-refund-error").remove();'
+            . 'var csrfToken=$("form[method=post] input[name=token],form[method=POST] input[name=token],input[name=token]").first().val()||injectedToken;'
+            . '$.post(location.href,{paymos_refund_action:b.data("mode"),request_token:b.data("token"),invoiceid:' . $invoiceId . ',token:csrfToken}'
+            . ').done(function(){location.reload();}).fail(function(xhr){'
+            . 'var data=xhr&&xhr.responseJSON?xhr.responseJSON:null;'
+            . 'if(!data&&xhr&&xhr.responseText){try{data=JSON.parse(xhr.responseText);}catch(e){data=null;}}'
+            . 'var msg=data&&data.message?String(data.message):fallback;'
+            . 'if(data&&data.reason){msg+=" ("+String(data.reason)+")";}'
+            . '$(\'<div class="alert alert-danger paymos-refund-error"></div>\').text(msg).appendTo("#paymos-refunds");'
+            . 'b.prop("disabled",false);});});});</script>';
     }
 
     private function assertRequest(array $input, ?array $draft)
@@ -484,8 +598,38 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return;
         }
         foreach (array('amount' => 'amount_decimal', 'currency' => 'currency', 'transid' => 'original_transid') as $inputKey => $draftKey) {
-            if (array_key_exists($inputKey, $input) && (!is_string($input[$inputKey])
-                || ($inputKey === 'amount' ? !AmountGuard::amountsEqual($input[$inputKey], $draft[$draftKey]) : $input[$inputKey] !== $draft[$draftKey]))) {
+            if (!array_key_exists($inputKey, $input)) {
+                continue;
+            }
+            $value = $input[$inputKey];
+            if ($inputKey === 'amount') {
+                if (is_int($value)) {
+                    $normalized = (string) $value;
+                } elseif (is_float($value)) {
+                    if (!is_finite($value)) {
+                        throw new \RuntimeException('refund_partial_or_changed_payment');
+                    }
+                    $normalized = rtrim(rtrim(sprintf('%.12F', $value), '0'), '.');
+                    if ($normalized === '' || $normalized === '-0') {
+                        $normalized = '0';
+                    }
+                } elseif (is_string($value)) {
+                    $normalized = $value;
+                } else {
+                    throw new \RuntimeException('refund_partial_or_changed_payment');
+                }
+                if (!AmountGuard::amountsEqual($normalized, $draft[$draftKey])) {
+                    throw new \RuntimeException('refund_partial_or_changed_payment');
+                }
+                continue;
+            }
+            if ($inputKey === 'currency') {
+                if (!is_string($value) || strtoupper(trim($value)) !== strtoupper(trim((string) $draft[$draftKey]))) {
+                    throw new \RuntimeException('refund_partial_or_changed_payment');
+                }
+                continue;
+            }
+            if (!is_string($value) || $value !== $draft[$draftKey]) {
                 throw new \RuntimeException('refund_partial_or_changed_payment');
             }
         }
@@ -514,7 +658,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             || !AmountGuard::amountsEqual((string) $invoice['credit'], '0') || count($accounts) !== 1
             || !in_array($mapping['status'] ?? '', array('paid', 'paid_over'), true)
             || !AmountGuard::amountsEqual((string) $invoice['total'], (string) $mapping['amount'])
-            || $snapshot['currency'] !== $mapping['currency']) {
+            || strtoupper(trim((string) $snapshot['currency'])) !== strtoupper(trim((string) $mapping['currency']))) {
             throw new \RuntimeException('refund_original_full_paid_required');
         }
         $draft = $this->draft($snapshot);
@@ -542,18 +686,20 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $parts = explode('.', $total, 2);
         $minor = ltrim($parts[0] . str_pad($parts[1] ?? '', 2, '0'), '0');
         $row = $snapshot['accounts'][0];
-        return array('amount_decimal' => $total, 'amount_minor' => $minor, 'currency' => $snapshot['currency'],
+        return array('amount_decimal' => $total, 'amount_minor' => $minor, 'currency' => strtoupper(trim((string) $snapshot['currency'])),
             'client_id' => (string) $snapshot['invoice']['userid'], 'original_transaction_id' => (string) $row['id'],
             'original_transid' => $row['transid'], 'send_email' => false);
     }
 
     private function assertInvoice(array $invoice, array $snapshot, RefundIntent $intent)
     {
+        $orderCurrency = strtoupper(trim((string) ($invoice['order']['currency'] ?? '')));
+        $mappingCurrency = strtoupper(trim((string) ($snapshot['mapping']['currency'] ?? '')));
         if (($invoice['invoice_id'] ?? '') !== $intent->invoiceId() || ($invoice['project_id'] ?? '') !== $intent->projectId()
             || ($invoice['is_test'] ?? null) !== ($intent->environment() === 'sandbox')
             || ($invoice['order']['external_id'] ?? '') !== $snapshot['mapping']['external_order_id']
             || !AmountGuard::amountsEqual($invoice['order']['amount'] ?? '', $snapshot['mapping']['amount'])
-            || ($invoice['order']['currency'] ?? '') !== $snapshot['mapping']['currency']) {
+            || $orderCurrency === '' || $orderCurrency !== $mappingCurrency) {
             throw new \RuntimeException('refund_invoice_scope_conflict');
         }
     }
@@ -643,10 +789,16 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $id = $input['invoiceid'];
             $invoices = $this->store->rows('SELECT i.*, c.code AS currency FROM tblinvoices i
                 JOIN tblclients u ON u.id = i.userid JOIN tblcurrencies c ON c.id = u.currency WHERE i.id = ?', array($id));
-            $mapping = $this->store->rows('SELECT * FROM mod_paymos_invoices WHERE whmcs_invoice_id = ? ORDER BY id DESC', array($id));
-            if (!$invoices || !$mapping) { throw new \RuntimeException('refund_payment_mapping_missing'); }
-            return array('invoice' => $invoices[0], 'currency' => $invoices[0]['currency'], 'mapping' => $mapping[0],
-                'accounts' => $this->store->rows('SELECT * FROM tblaccounts WHERE invoiceid = ? ORDER BY id', array($id)));
+            $mappings = $this->store->rows('SELECT * FROM mod_paymos_invoices WHERE whmcs_invoice_id = ? ORDER BY id DESC', array($id));
+            if (!$invoices || !$mappings) { throw new \RuntimeException('refund_payment_mapping_missing'); }
+            $accounts = $this->store->rows('SELECT * FROM tblaccounts WHERE invoiceid = ? ORDER BY id', array($id));
+            $selected = $this->selectPaidMapping($mappings, $accounts);
+            return array(
+                'invoice' => $invoices[0],
+                'currency' => strtoupper(trim((string) ($invoices[0]['currency'] ?? ''))),
+                'mapping' => $selected,
+                'accounts' => $accounts,
+            );
         }
         if ($command === 'marker') { return $this->store->rows('SELECT * FROM tblaccounts WHERE transid = ?', array($input['transid'])); }
         if ($command === 'RefundInvoicePayment') {
@@ -671,5 +823,61 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $response = localAPI($command, $input);
         if (!is_array($response)) { throw new \RuntimeException('refund_native_response_unknown'); }
         return $response;
+    }
+
+    /**
+     * Prefer the mapping row whose paymos_invoice_id matches the paid tblaccounts
+     * transaction, then any paid/paid_over row, instead of blindly selecting a
+     * newer creating/create_failed attempt row.
+     *
+     * @param array<int, array<string, mixed>> $mappings
+     * @param array<int, array<string, mixed>> $accounts
+     * @return array<string, mixed>
+     */
+    private function selectPaidMapping(array $mappings, array $accounts): array
+    {
+        $paidTransIds = array();
+        foreach ($accounts as $account) {
+            if ((string) ($account['gateway'] ?? '') !== 'paymosgateway') {
+                continue;
+            }
+            $amountIn = AmountGuard::normalizeDecimal((string) ($account['amountin'] ?? '0'));
+            $transId = isset($account['transid']) && is_string($account['transid']) ? $account['transid'] : '';
+            if ($amountIn !== null && $amountIn !== '0' && $amountIn[0] !== '-' && $transId !== '') {
+                $paidTransIds[] = $transId;
+            }
+        }
+
+        if (count($paidTransIds) > 0) {
+            $fallbackTxMatch = null;
+            foreach ($mappings as $row) {
+                $paymosId = isset($row['paymos_invoice_id']) ? (string) $row['paymos_invoice_id'] : '';
+                if ($paymosId === '' || strpos($paymosId, 'pending:') === 0) {
+                    continue;
+                }
+                $prefix = 'paymos_' . $paymosId . '_';
+                foreach ($paidTransIds as $transId) {
+                    if (strpos($transId, $prefix) === 0) {
+                        if (in_array((string) ($row['status'] ?? ''), array('paid', 'paid_over'), true)) {
+                            return $row;
+                        }
+                        if ($fallbackTxMatch === null) {
+                            $fallbackTxMatch = $row;
+                        }
+                    }
+                }
+            }
+            if ($fallbackTxMatch !== null) {
+                return $fallbackTxMatch;
+            }
+        }
+
+        foreach ($mappings as $row) {
+            if (in_array((string) ($row['status'] ?? ''), array('paid', 'paid_over'), true)) {
+                return $row;
+            }
+        }
+
+        return $mappings[0];
     }
 }

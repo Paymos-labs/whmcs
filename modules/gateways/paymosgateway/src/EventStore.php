@@ -47,9 +47,12 @@ final class EventStore implements CommitAwareEventStoreInterface
             ->where('expires_at', '<', $now)
             ->delete();
 
-        $exists = \WHMCS\Database\Capsule::table(Migrations::EVENTS_TABLE)
-            ->where('event_id', $eventId)
-            ->first();
+        $existsQuery = \WHMCS\Database\Capsule::table(Migrations::EVENTS_TABLE)
+            ->where('event_id', $eventId);
+        if (method_exists($existsQuery, 'useWritePdo')) {
+            $existsQuery->useWritePdo();
+        }
+        $exists = $existsQuery->first();
         if ($exists) {
             return false;
         }
@@ -67,7 +70,7 @@ final class EventStore implements CommitAwareEventStoreInterface
             // Only a competing unique-key insert means busy/duplicate. Storage
             // failures must reach the callback as 500 so operators can diagnose them.
             $errorInfo = isset($e->errorInfo) && is_array($e->errorInfo) ? $e->errorInfo : array();
-            if (($errorInfo[1] ?? null) === 1062 || (string) $e->getCode() === '23505') {
+            if ((int) ($errorInfo[1] ?? 0) === 1062 || (string) $e->getCode() === '23505') {
                 return false;
             }
             throw new InfrastructureException('WHMCS event storage failed.', 0, $e);
@@ -92,9 +95,12 @@ final class EventStore implements CommitAwareEventStoreInterface
             return $this->fallback()->isCommitted($eventId);
         }
 
-        $row = \WHMCS\Database\Capsule::table(Migrations::EVENTS_TABLE)
-            ->where('event_id', (string) $eventId)
-            ->first();
+        $rowQuery = \WHMCS\Database\Capsule::table(Migrations::EVENTS_TABLE)
+            ->where('event_id', (string) $eventId);
+        if (method_exists($rowQuery, 'useWritePdo')) {
+            $rowQuery->useWritePdo();
+        }
+        $row = $rowQuery->first();
         if (!$row) {
             return false;
         }

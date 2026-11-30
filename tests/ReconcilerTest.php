@@ -292,3 +292,103 @@ function test_whmcs_reconciler_silently_skips_open_awaiting_client_without_snaps
         assertSameValue('Snapshot mismatch', $adapter->logs[0]['status'], $label . ' mismatch log status must be Snapshot mismatch.');
     }
 }
+
+function test_whmcs_reconciler_snapshot_fails_closed_on_missing_fields_invoice_id_or_is_test()
+{
+    $validApi = array(
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => array('external_id' => 'whmcs_42_0', 'amount' => '100', 'currency' => 'USD'),
+    );
+
+    $badPayloads = array(
+        'missing_invoice_id' => array_diff_key($validApi, array('invoice_id' => true)),
+        'wrong_invoice_id' => array_merge($validApi, array('invoice_id' => 'inv_other')),
+        'empty_project_id' => array_merge($validApi, array('project_id' => '')),
+        'missing_external_id' => array_merge($validApi, array('order' => array('amount' => '100', 'currency' => 'USD'))),
+        'empty_amount' => array_merge($validApi, array('order' => array('external_id' => 'whmcs_42_0', 'amount' => '', 'currency' => 'USD'))),
+        'empty_currency' => array_merge($validApi, array('order' => array('external_id' => 'whmcs_42_0', 'amount' => '100', 'currency' => ''))),
+        'missing_is_test' => array_diff_key($validApi, array('is_test' => true)),
+        'string_is_test' => array_merge($validApi, array('is_test' => 'true')),
+        'wrong_is_test' => array_merge($validApi, array('is_test' => false)),
+    );
+
+    foreach ($badPayloads as $label => $apiPayload) {
+        $store = whmcs_store_with_invoice();
+        $adapter = new FakeWhmcsAdapter();
+        $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+            new HttpResponse(200, json_encode($apiPayload), array()),
+        )));
+
+        $count = (new Reconciler($store, $adapter, static function () use ($client) {
+            return $client;
+        }))->run(whmcs_gateway_params(), 1709000000);
+
+        assertSameValue(0, $count, $label . ': must fail closed without applying payment.');
+        assertSameValue(0, count($adapter->payments), $label . ': must not call addInvoicePayment.');
+        assertSameValue(1, count($adapter->logs), $label . ': must log Snapshot mismatch.');
+        assertSameValue('Snapshot mismatch', $adapter->logs[0]['status'], $label . ': log status must be Snapshot mismatch.');
+    }
+}
+
+function test_whmcs_reconciler_excludes_creating_rows_from_window_and_synthesizes_paid_late()
+{
+    // 1. STATUS_CREATING rows are excluded from findUnpaidRecent() in both InMemoryInvoiceStore and InvoiceStore (Capsule).
+    foreach (array(new InMemoryInvoiceStore(), new PaymosWhmcs\InvoiceStore()) as $store) {
+        FakeWhmcsCapsuleState::reset();
+        $store->save(array(
+            'whmcs_invoice_id' => 10,
+            'paymos_invoice_id' => 'pending:whmcs_10_0',
+            'external_order_id' => 'whmcs_10_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '50.00',
+            'currency' => 'USD',
+            'payment_url' => '',
+            'status' => PaymosWhmcs\GatewayLink::STATUS_CREATING,
+            'renew_count' => 0,
+        ));
+        $store->save(array(
+            'whmcs_invoice_id' => 42,
+            'paymos_invoice_id' => 'inv_open',
+            'external_order_id' => 'whmcs_42_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://checkout.paymos.test/inv_open',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        ));
+        $recent = $store->findUnpaidRecent(1, time() - 3600);
+        assertSameValue(1, count($recent), 'findUnpaidRecent(1) must return the real open invoice, not be starved by creating rows.');
+        assertSameValue('inv_open', $recent[0]['paymos_invoice_id'], 'findUnpaidRecent() must exclude STATUS_CREATING.');
+    }
+
+    // 2. Reconciler detects paid_late_at on an expired invoice and synthesizes invoice.paid_late without booking payment.
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'status' => 'expired',
+            'is_test' => true,
+            'paid_late_at' => 1777978800,
+            'order' => array('external_id' => 'whmcs_42_0', 'amount' => '100', 'currency' => 'USD'),
+        )), array()),
+    )));
+
+    $count = (new Reconciler($store, $adapter, static function () use ($client) {
+        return $client;
+    }))->run(whmcs_gateway_params(), 1709000000);
+
+    assertSameValue(0, $count, 'paid_late reconciliation must not book an automatic payment.');
+    assertSameValue(0, count($adapter->payments), 'paid_late reconciliation must never call addInvoicePayment.');
+    $row = $store->findByWhmcsInvoiceId(42);
+    assertSameValue('reconcile_inv_123_paid_late', $row['paid_late_noted'], 'paid_late reconciliation must persist paid_late_noted.');
+    assertSameValue('expired', $row['status'], 'paid_late reconciliation must also close the row with its terminal unpaid status.');
+    assertContainsValue('Paymos: the customer finished paying for this order after the invoice closed.', $adapter->logs[0]['status'], 'paid_late reconciliation must write the manual-review log note.');
+}

@@ -2,31 +2,51 @@
 
 declare(strict_types=1);
 
-require_once __DIR__ . '/../../../init.php';
-require_once __DIR__ . '/../../../includes/gatewayfunctions.php';
-require_once __DIR__ . '/../../../includes/invoicefunctions.php';
-require_once __DIR__ . '/../paymosgateway/src/Autoloader.php';
+header('Content-Type: text/plain; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
 
-\PaymosWhmcs\Autoloader::register();
-
-$gatewayModuleName = basename(__FILE__, '.php');
-$gatewayParams = getGatewayVariables($gatewayModuleName);
-
-if (!is_array($gatewayParams) || empty($gatewayParams['type'])) {
-    http_response_code(403);
-    echo 'Module not activated';
+if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    http_response_code(405);
+    header('Allow: POST');
+    echo 'Method Not Allowed';
     exit;
 }
 
-\PaymosWhmcs\Migrations::ensure();
+try {
+    require_once __DIR__ . '/../../../init.php';
+    require_once __DIR__ . '/../../../includes/gatewayfunctions.php';
+    require_once __DIR__ . '/../../../includes/invoicefunctions.php';
+    require_once __DIR__ . '/../paymosgateway/src/Autoloader.php';
 
-$rawBody = file_get_contents('php://input');
-$signature = isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) ? (string) $_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] : '';
-$result = (new \PaymosWhmcs\CallbackProcessor(
-    new \PaymosWhmcs\WhmcsAdapter(),
-    new \PaymosWhmcs\InvoiceStore(),
-    new \PaymosWhmcs\EventStore()
-))->handle($rawBody === false ? '' : $rawBody, $signature, $gatewayParams);
+    \PaymosWhmcs\Autoloader::register();
 
-http_response_code($result->statusCode());
-echo $result->body();
+    $gatewayModuleName = basename(__FILE__, '.php');
+    $gatewayParams = getGatewayVariables($gatewayModuleName);
+
+    if (!is_array($gatewayParams) || empty($gatewayParams['type'])) {
+        http_response_code(403);
+        echo 'Module not activated';
+        exit;
+    }
+
+    $rawBody = file_get_contents('php://input');
+    $signature = \PaymosWhmcs\CallbackProcessor::extractSignatureHeader();
+    $result = (new \PaymosWhmcs\CallbackProcessor(
+        new \PaymosWhmcs\WhmcsAdapter(),
+        new \PaymosWhmcs\InvoiceStore(),
+        new \PaymosWhmcs\EventStore()
+    ))->handle($rawBody === false ? '' : $rawBody, $signature, $gatewayParams);
+
+    http_response_code($result->statusCode());
+    echo $result->body();
+} catch (\Throwable $e) {
+    if (function_exists('logTransaction')) {
+        try {
+            logTransaction('paymosgateway', array('error' => $e->getMessage()), 'Internal error');
+        } catch (\Throwable $logError) {
+            // Preserve controlled 500 response even when logging fails.
+        }
+    }
+    http_response_code(500);
+    echo 'Processing failed';
+}

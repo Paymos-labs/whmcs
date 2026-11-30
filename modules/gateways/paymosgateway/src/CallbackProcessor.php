@@ -12,6 +12,7 @@ use Paymos\Exception\TimestampSkewException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
+use Paymos\Webhook\CommitAwareEventStoreInterface;
 use Paymos\Webhook\EventStoreInterface;
 use Paymos\Webhook\MultiEnvironmentWebhookVerifier;
 use Paymos\Webhook\WebhookEvent;
@@ -43,14 +44,77 @@ final class CallbackProcessor
     }
 
     /**
+     * Extract the X-Webhook-Signature header across CGI/FastCGI/Apache/Nginx setups.
+     *
+     * @param array<string, mixed>|null $server
+     * @param array<string, mixed>|null $headers
+     */
+    public static function extractSignatureHeader(?array $server = null, ?array $headers = null): string
+    {
+        $server = $server !== null ? $server : $_SERVER;
+        foreach (array('HTTP_X_WEBHOOK_SIGNATURE', 'REDIRECT_HTTP_X_WEBHOOK_SIGNATURE') as $key) {
+            if (isset($server[$key]) && is_scalar($server[$key]) && trim((string) $server[$key]) !== '') {
+                return trim((string) $server[$key]);
+            }
+        }
+
+        if ($headers === null) {
+            if (function_exists('getallheaders')) {
+                $fetched = getallheaders();
+                $headers = is_array($fetched) ? $fetched : array();
+            } elseif (function_exists('apache_request_headers')) {
+                $fetched = apache_request_headers();
+                $headers = is_array($fetched) ? $fetched : array();
+            } else {
+                $headers = array();
+            }
+        }
+
+        foreach ($headers as $name => $value) {
+            if (is_string($name) && strcasecmp(trim($name), 'X-Webhook-Signature') === 0
+                && is_scalar($value) && trim((string) $value) !== '') {
+                return trim((string) $value);
+            }
+        }
+
+        return '';
+    }
+
+    /**
      * @param array<string, mixed> $gatewayParams
      */
     public function handle($rawBody, $signatureHeader, array $gatewayParams, $now = null)
     {
         $refundDelivery = false;
         try {
-            $config = Config::fromParams($gatewayParams);
-            $verified = (new MultiEnvironmentWebhookVerifier($config->webhookSecrets(), $this->eventStore))
+            $config = Config::fromParamsForAnyEnvironment($gatewayParams);
+            // Defer schema checks/DDL until after HMAC verification succeeds so
+            // unauthenticated requests never touch DDL or table initialization.
+            $eventStore = new class($this->eventStore) implements CommitAwareEventStoreInterface {
+                /** @var EventStoreInterface */
+                private $inner;
+
+                public function __construct(EventStoreInterface $inner)
+                {
+                    $this->inner = $inner;
+                }
+
+                public function remember($eventId, $ttlSeconds)
+                {
+                    Migrations::ensure();
+                    return $this->inner->remember($eventId, $ttlSeconds);
+                }
+
+                public function isCommitted($eventId)
+                {
+                    if ($this->inner instanceof CommitAwareEventStoreInterface) {
+                        return $this->inner->isCommitted($eventId);
+                    }
+
+                    return true;
+                }
+            };
+            $verified = (new MultiEnvironmentWebhookVerifier($config->webhookSecrets(), $eventStore))
                 ->process($signatureHeader, $rawBody, $now);
             $environment = $verified->environment();
             $event = $verified->event();
@@ -96,7 +160,11 @@ final class CallbackProcessor
             return new CallbackResult(409, 'In progress');
         } catch (InfrastructureException | \PDOException $e) {
             $this->releaseEvent();
-            $this->whmcs->logTransaction($this->gatewayName($gatewayParams), array('error' => $e->getMessage()), 'Storage error');
+            $logData = array('error' => $e->getMessage());
+            if ($e->getPrevious() !== null) {
+                $logData['cause'] = $e->getPrevious()->getMessage();
+            }
+            $this->whmcs->logTransaction($this->gatewayName($gatewayParams), $logData, 'Storage error');
             return new CallbackResult(500, 'Processing failed');
         } catch (\InvalidArgumentException $e) {
             $this->releaseEvent();
@@ -125,14 +193,18 @@ final class CallbackProcessor
     {
         $invoiceId = $this->field($invoice, array('invoice_id'));
         $status = $this->field($invoice, array('status'));
+        $isPaidLate = !empty($invoice['paid_late_at']) && empty($row['paid_late_noted']);
         $event = new WebhookEvent(array(
-            'event_id' => 'reconcile_' . $invoiceId . '_' . $status,
-            'event_type' => $this->eventTypeForStatus($status),
+            'event_id' => $isPaidLate ? ('reconcile_' . $invoiceId . '_paid_late') : ('reconcile_' . $invoiceId . '_' . $status),
+            'event_type' => $isPaidLate ? 'invoice.paid_late' : $this->eventTypeForStatus($status),
             'occurred_at' => (int) $now,
             'data' => $invoice,
         ));
 
-        return $this->applyEventToWhmcs($event, (string) $row['environment'], $row, $gatewayParams, false, true);
+        $environment = isset($row['environment']) ? (string) $row['environment'] : '';
+        $this->assertPayloadEnvironment($event, $environment);
+
+        return $this->applyEventToWhmcs($event, $environment, $row, $gatewayParams, false, true);
     }
 
     /**
@@ -167,10 +239,16 @@ final class CallbackProcessor
      */
     private function applyEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron)
     {
+        $this->assertRowMatchesEvent($row, $event, $environment);
         // Deleted invoices cannot receive money and need no database payment lock.
-        if ($fromCron && count($this->whmcs->getInvoice((int) $row['whmcs_invoice_id'])) === 0) {
+        // Run the non-dying getInvoice() check on BOTH webhook and cron paths before checkInvoiceId().
+        if (count($this->whmcs->getInvoice((int) $row['whmcs_invoice_id'])) === 0) {
             $this->invoiceStore->updateStatus((string) $row['paymos_invoice_id'], InvoiceStore::STATUS_WHMCS_INVOICE_MISSING);
-            $this->whmcs->logTransaction($this->gatewayName($gatewayParams), $event->toArray(), 'Reconcile: WHMCS invoice not found');
+            $this->whmcs->logTransaction(
+                $this->gatewayName($gatewayParams),
+                $event->toArray(),
+                ($fromCron ? 'Reconcile: ' : 'Callback: ') . 'WHMCS invoice not found'
+            );
             return false;
         }
         return $this->whmcs->withInvoiceLock((int) $row['whmcs_invoice_id'], function () use ($event, $environment, $row, $gatewayParams, $reverseVerify, $fromCron) {
@@ -185,21 +263,26 @@ final class CallbackProcessor
     private function applyLockedEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron)
     {
         $gatewayName = $this->gatewayName($gatewayParams);
-        if ($fromCron) {
-            $whmcsInvoiceId = (int) $row['whmcs_invoice_id'];
-            // getInvoice() is empty only on "Invoice ID Not Found"; any other
-            // failure throws, and the reconciler leaves the row for the next run.
-            if (count($this->whmcs->getInvoice($whmcsInvoiceId)) === 0) {
-                // The WHMCS invoice was deleted. Nothing can be booked against it
-                // any more; close the row so the next run does not fetch it again.
-                $this->invoiceStore->updateStatus((string) $row['paymos_invoice_id'], InvoiceStore::STATUS_WHMCS_INVOICE_MISSING);
-                $this->whmcs->logTransaction($gatewayName, $event->toArray(), 'Reconcile: WHMCS invoice not found');
-                return false;
-            }
-        } else {
-            $whmcsInvoiceId = $this->whmcs->checkInvoiceId((int) $row['whmcs_invoice_id'], $gatewayName);
-        }
+        $whmcsInvoiceId = (int) $row['whmcs_invoice_id'];
         $this->assertRowMatchesEvent($row, $event, $environment);
+
+        // getInvoice() is empty only on "Invoice ID Not Found"; any other
+        // failure throws, and the callback/reconciler leaves the row for retry.
+        $currentInvoice = $this->whmcs->getInvoice($whmcsInvoiceId);
+        if (count($currentInvoice) === 0) {
+            // The WHMCS invoice was deleted. Nothing can be booked against it
+            // any more; close the row cleanly without invoking dying checkCbInvoiceID().
+            $this->invoiceStore->updateStatus((string) $row['paymos_invoice_id'], InvoiceStore::STATUS_WHMCS_INVOICE_MISSING);
+            $this->whmcs->logTransaction(
+                $gatewayName,
+                $event->toArray(),
+                ($fromCron ? 'Reconcile: ' : 'Callback: ') . 'WHMCS invoice not found'
+            );
+            return false;
+        }
+        if (!$fromCron) {
+            $whmcsInvoiceId = $this->whmcs->checkInvoiceId($whmcsInvoiceId, $gatewayName);
+        }
 
         if (StatusMapper::invoiceAction($event->type(), $event->status()) !== StatusMapper::ACTION_NOTE_PAID_LATE
             && StatusMapper::isFinalStatus(isset($row['status']) ? (string) $row['status'] : '')) {
@@ -209,19 +292,28 @@ final class CallbackProcessor
 
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment, $gatewayParams)))->verify($event, array(
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
                 'currency' => (string) $row['currency'],
+                'environment' => $environment,
             ));
 
             if (!$result->isVerified()) {
                 throw new \RuntimeException('Paymos reverse verification failed: ' . $result->reason());
             }
+
+            // Re-read WHMCS invoice state after the up-to-30s HTTP reverse verification.
+            $currentInvoice = $this->whmcs->getInvoice($whmcsInvoiceId);
+            if (count($currentInvoice) === 0) {
+                $this->invoiceStore->updateStatus((string) $row['paymos_invoice_id'], InvoiceStore::STATUS_WHMCS_INVOICE_MISSING);
+                $this->whmcs->logTransaction($gatewayName, $event->toArray(), 'Callback: WHMCS invoice not found');
+                return false;
+            }
         }
 
         $action = StatusMapper::invoiceAction($event->type(), $event->status());
-        $currentInvoice = $this->whmcs->getInvoice($whmcsInvoiceId);
 
         // Roll-back / double-payment guard. WHMCS marks an invoice "Paid" once its
         // balance hits zero; a second PAYMENT_COMPLETE event (paid then paid_over,
@@ -259,6 +351,9 @@ final class CallbackProcessor
             $this->whmcs->logTransaction($gatewayName, $event->toArray(), 'Paymos: the customer finished paying for this order after the invoice closed. Check stock, then fulfil the order manually or refund the payment. Invoice: '
                 . $event->invoiceId());
             $row['paid_late_noted'] = $event->id() !== '' ? $event->id() : '1';
+            if (StatusMapper::isFinalStatus($event->status()) && !$rowIsFinal) {
+                $row['status'] = $event->status();
+            }
             $this->invoiceStore->save($row);
             return false;
         }
@@ -268,19 +363,26 @@ final class CallbackProcessor
             return false;
         }
 
-        // The currency the WHMCS invoice is kept in. Asked before anything is
-        // recorded: when WHMCS cannot answer, the RuntimeException leaves the
-        // event for the redelivery (400) or the row for the next cron run —
-        // a row already marked paid would make both of them ignore it.
-        $invoiceCurrency = $action === StatusMapper::ACTION_PAYMENT_COMPLETE
-            ? strtoupper(trim((string) $this->whmcs->invoiceCurrency($whmcsInvoiceId)))
-            : '';
-
         if ($action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
             $this->invoiceStore->updateStatus($event->invoiceId(), $event->status());
             $this->whmcs->logTransaction($gatewayName, $event->toArray(), $event->status() === '' ? $action : $event->status());
             return false;
         }
+
+        // Only allow automatic payment booking on open payable WHMCS invoice statuses.
+        // Cancelled, Draft, Refunded, Collections, or unknown statuses must hold for manual review.
+        $invoiceStatus = $this->invoiceStatus($currentInvoice);
+        if (!in_array($invoiceStatus, array('unpaid', 'payment pending'), true)) {
+            $reportedStatus = $invoiceStatus !== '' ? $invoiceStatus : 'unknown';
+            $this->whmcs->logTransaction($gatewayName, $event->toArray(), 'Manual review: WHMCS invoice status is ' . $reportedStatus);
+            throw new \RuntimeException('Paymos payment requires manual review because WHMCS invoice status is ' . $reportedStatus . '.');
+        }
+
+        // The currency the WHMCS invoice is kept in. Asked before anything is
+        // recorded: when WHMCS cannot answer, the RuntimeException leaves the
+        // event for the redelivery (400) or the row for the next cron run —
+        // a row already marked paid would make both of them ignore it.
+        $invoiceCurrency = strtoupper(trim((string) $this->whmcs->invoiceCurrency($whmcsInvoiceId)));
 
         $currentAmount = $this->currentInvoiceAmount($currentInvoice, $row);
 
@@ -333,6 +435,9 @@ final class CallbackProcessor
         if (!$fromCron) {
             $this->whmcs->checkTransactionId($transactionId);
         }
+        if (method_exists($this->whmcs, 'assertInvoiceLockOwned')) {
+            $this->whmcs->assertInvoiceLockOwned($whmcsInvoiceId);
+        }
         // Credit what the Paymos invoice charged (reverse-verified above), not the
         // WHMCS total: after a partial payment the total would over-credit.
         $this->whmcs->addInvoicePayment($whmcsInvoiceId, $transactionId, $this->amount($row['amount']), $this->paymentFee($event, $invoiceCurrency), $gatewayName);
@@ -344,10 +449,19 @@ final class CallbackProcessor
     /**
      * @param array<string, mixed> $invoice
      */
-    private function invoiceIsPaid(array $invoice)
+    private function invoiceStatus(array $invoice): string
     {
         return isset($invoice['status']) && is_scalar($invoice['status'])
-            && strtolower(trim((string) $invoice['status'])) === 'paid';
+            ? strtolower(trim((string) $invoice['status']))
+            : '';
+    }
+
+    /**
+     * @param array<string, mixed> $invoice
+     */
+    private function invoiceIsPaid(array $invoice)
+    {
+        return $this->invoiceStatus($invoice) === 'paid';
     }
 
     private function isCompleteOrDowngrade($action)
@@ -386,10 +500,14 @@ final class CallbackProcessor
         if ($fee === '' || !is_numeric($fee) || $invoiceCurrency === '') {
             return '0.00';
         }
+        $feeFloat = (float) $fee;
+        if (!is_finite($feeFloat) || $feeFloat < 0.0) {
+            return '0.00';
+        }
 
         $feeCurrency = strtoupper(trim($this->field($payload, array('data', 'payment', 'currency'))));
         if ($feeCurrency !== '' && $feeCurrency === $invoiceCurrency) {
-            return number_format((float) $fee, 2, '.', '');
+            return number_format($feeFloat, 2, '.', '');
         }
 
         if (strtoupper(trim($event->orderCurrency())) !== $invoiceCurrency) {
@@ -397,11 +515,20 @@ final class CallbackProcessor
         }
 
         $rate = $this->field($payload, array('data', 'payment', 'exchange_rate'));
-        if ($rate === '' || !is_numeric($rate) || (float) $rate <= 0.0) {
+        if ($rate === '' || !is_numeric($rate)) {
+            return '0.00';
+        }
+        $rateFloat = (float) $rate;
+        if (!is_finite($rateFloat) || $rateFloat <= 0.0) {
             return '0.00';
         }
 
-        return number_format((float) $fee * (float) $rate, 2, '.', '');
+        $converted = $feeFloat * $rateFloat;
+        if (!is_finite($converted) || $converted < 0.0) {
+            return '0.00';
+        }
+
+        return number_format($converted, 2, '.', '');
     }
 
     private function amount($value)
@@ -445,10 +572,12 @@ final class CallbackProcessor
 
     private function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
+        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
+            throw new \RuntimeException('Paymos webhook payload is missing a boolean is_test flag.');
         }
+        $isTest = $data['is_test'];
 
         if ($environment === 'sandbox' && $isTest !== true) {
             throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
@@ -468,8 +597,9 @@ final class CallbackProcessor
             return call_user_func($this->clientFactory, $environment);
         }
 
-        $config = Config::fromParams($gatewayParams);
-        return new Client($config->clientConfigForEnvironment($environment));
+        $env = strtolower(trim((string) $environment));
+        $config = Config::fromParams(array_merge($gatewayParams, array('mode' => $env)));
+        return new Client($config->clientConfigForEnvironment($env));
     }
 
     /**
@@ -477,9 +607,14 @@ final class CallbackProcessor
      */
     private function gatewayName(array $gatewayParams)
     {
-        return isset($gatewayParams['paymentmethod']) && is_scalar($gatewayParams['paymentmethod'])
-            ? (string) $gatewayParams['paymentmethod']
-            : 'paymosgateway';
+        if (isset($gatewayParams['paymentmethod']) && is_scalar($gatewayParams['paymentmethod'])) {
+            $name = trim((string) $gatewayParams['paymentmethod']);
+            if ($name !== '') {
+                return $name;
+            }
+        }
+
+        return 'paymosgateway';
     }
 
     /**

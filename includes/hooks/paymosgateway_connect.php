@@ -7,10 +7,11 @@ if (!defined('WHMCS')) {
 }
 
 $paymosAutoloader = dirname(__DIR__, 2) . '/modules/gateways/paymosgateway/src/Autoloader.php';
-if (is_file($paymosAutoloader)) {
-    require_once $paymosAutoloader;
-    \PaymosWhmcs\Autoloader::register();
+if (!is_file($paymosAutoloader)) {
+    return;
 }
+require_once $paymosAutoloader;
+\PaymosWhmcs\Autoloader::register();
 
 function paymosgateway_connect_authorize($csrf = true)
 {
@@ -34,11 +35,58 @@ function paymosgateway_connect_language()
     return \PaymosWhmcs\Translation::adminLanguageParams();
 }
 
-if (isset($_POST['paymos_connect_action'])) {
+function paymosgateway_connect_is_gateway_active()
+{
+    if (!function_exists('getGatewayVariables')) {
+        $root = defined('ROOTDIR') ? rtrim((string) ROOTDIR, '/\\') : dirname(__DIR__, 2);
+        $path = $root . '/includes/gatewayfunctions.php';
+        if (is_file($path)) {
+            require_once $path;
+        }
+    }
+    if (function_exists('getGatewayVariables')) {
+        $params = getGatewayVariables('paymosgateway');
+        return is_array($params) && !empty($params['type']);
+    }
+    if (class_exists('\\WHMCS\\Database\\Capsule')) {
+        $row = \WHMCS\Database\Capsule::table('tblpaymentgateways')
+            ->where('gateway', 'paymosgateway')
+            ->where('setting', 'type')
+            ->first();
+        return $row !== null && isset($row->value) && trim((string) $row->value) !== '';
+    }
+    return false;
+}
+
+function paymosgateway_connect_normalize_url($url)
+{
+    $trimmed = rtrim(trim((string) $url), '/');
+    if ($trimmed === '') {
+        return '';
+    }
+    $parts = parse_url($trimmed);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        return $trimmed;
+    }
+    $scheme = strtolower((string) $parts['scheme']);
+    $host = strtolower((string) $parts['host']);
+    $port = isset($parts['port']) ? ':' . (int) $parts['port'] : '';
+    if ($scheme === 'https' && $port === ':443') {
+        $port = '';
+    }
+    $path = isset($parts['path']) ? rtrim((string) $parts['path'], '/') : '';
+    return $scheme . '://' . $host . $port . $path;
+}
+
+if (defined('ADMINAREA') && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['paymos_connect_action'])) {
     header('Content-Type: application/json');
+    header('X-Content-Type-Options: nosniff');
     try {
         // Authorize both start and poll before touching the device state or credentials.
         paymosgateway_connect_authorize();
+        if (!paymosgateway_connect_is_gateway_active()) {
+            throw new \RuntimeException('Paymos gateway module is not activated.');
+        }
         $systemUrl = rtrim((string) \WHMCS\Config\Setting::getValue('SystemURL'), '/');
         if ($systemUrl === '' || stripos($systemUrl, 'https://') !== 0) {
             throw new \RuntimeException('WHMCS System URL must use HTTPS.');
@@ -66,7 +114,8 @@ if (isset($_POST['paymos_connect_action'])) {
         }
         $result = $client->poll((string) $state['device_code']);
         if ($result['status'] === 'connected') {
-            if ($result['plugin'] !== 'whmcs' || rtrim((string) $result['source_url'], '/') !== $systemUrl) {
+            if ($result['plugin'] !== 'whmcs'
+                || paymosgateway_connect_normalize_url((string) $result['source_url']) !== paymosgateway_connect_normalize_url($systemUrl)) {
                 throw new \RuntimeException('Paymos connection response does not match this WHMCS installation.');
             }
             \PaymosWhmcs\CredentialStore::saveCredentials($result['credentials']);
@@ -88,6 +137,7 @@ if (isset($_POST['paymos_connect_action'])) {
     }
 }
 
+if (function_exists('add_hook')) {
 add_hook('AdminAreaFooterOutput', 1, static function ($vars) {
     $requestUri = isset($_SERVER['REQUEST_URI']) ? (string) $_SERVER['REQUEST_URI'] : '';
     if (strpos($requestUri, 'configgateways.php') === false) {
@@ -143,3 +193,4 @@ add_hook('AdminAreaFooterOutput', 1, static function ($vars) {
         . 'var i=Math.max(1,Number(j.interval||5))*1000;setTimeout(function p(){post("poll").then(function(x){if(x.error)throw new Error(x.error);if(x.status==="connected"){location.reload();return;}setTimeout(p,x.status==="slow_down"?i+5000:i);}).catch(function(e){say(labels.failed);b.disabled=false;});},i);'
         . '}).catch(function(e){if(t&&!t.closed)t.close();s.textContent=labels.failed;b.disabled=false;});};})();</script>';
 });
+}

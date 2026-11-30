@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PaymosWhmcs;
 
+use Paymos\Plugin\StatusMapper;
+
 final class InvoiceStore implements InvoiceStoreInterface
 {
     /**
@@ -25,6 +27,17 @@ final class InvoiceStore implements InvoiceStoreInterface
             GatewayLink::STATUS_CREATE_FAILED);
     }
 
+    /**
+     * Statuses excluded from the reconciliation query, including pending create
+     * intents so they cannot starve real open invoices out of the query limit.
+     *
+     * @return array<int, string>
+     */
+    public static function nonReconcilableStatuses()
+    {
+        return array_merge(self::closedStatuses(), array(GatewayLink::STATUS_CREATING));
+    }
+
     /** @var InMemoryInvoiceStore|null */
     private $fallback;
 
@@ -34,10 +47,13 @@ final class InvoiceStore implements InvoiceStoreInterface
             return $this->fallback()->findByWhmcsInvoiceId($invoiceId);
         }
 
-        $row = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+        $query = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
             ->where('whmcs_invoice_id', (int) $invoiceId)
-            ->orderBy('id', 'desc')
-            ->first();
+            ->orderBy('id', 'desc');
+        if (method_exists($query, 'useWritePdo')) {
+            $query->useWritePdo();
+        }
+        $row = $query->first();
 
         return $this->toArray($row);
     }
@@ -48,12 +64,15 @@ final class InvoiceStore implements InvoiceStoreInterface
             return $this->fallback()->findPaidLateByWhmcsInvoiceId($invoiceId);
         }
 
-        $row = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+        $query = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
             ->where('whmcs_invoice_id', (int) $invoiceId)
             ->whereNotNull('paid_late_noted')
             ->where('paid_late_noted', '<>', '')
-            ->orderBy('id', 'desc')
-            ->first();
+            ->orderBy('id', 'desc');
+        if (method_exists($query, 'useWritePdo')) {
+            $query->useWritePdo();
+        }
+        $row = $query->first();
 
         return $this->toArray($row);
     }
@@ -64,10 +83,12 @@ final class InvoiceStore implements InvoiceStoreInterface
             return $this->fallback()->findByExternalOrderId($externalOrderId);
         }
 
-        $row = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
-            ->where('external_order_id', (string) $externalOrderId)
-            ->useWritePdo()
-            ->first();
+        $query = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+            ->where('external_order_id', (string) $externalOrderId);
+        if (method_exists($query, 'useWritePdo')) {
+            $query->useWritePdo();
+        }
+        $row = $query->first();
 
         return $this->toArray($row);
     }
@@ -99,19 +120,71 @@ final class InvoiceStore implements InvoiceStoreInterface
             $data['paid_late_noted'] = $row['paid_late_noted'] === null ? null : (string) $row['paid_late_noted'];
         }
 
-        $existing = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
-            ->where('external_order_id', $data['external_order_id'])
-            ->first();
+        $existingQuery = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+            ->where('external_order_id', $data['external_order_id']);
+        if (method_exists($existingQuery, 'useWritePdo')) {
+            $existingQuery->useWritePdo();
+        }
+        $existing = $existingQuery->first();
 
         if ($existing) {
-            \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
-                ->where('external_order_id', $data['external_order_id'])
-                ->update($data);
+            $this->updateExisting($existing, $data, $now);
             return;
         }
 
         $data['created_at'] = $now;
-        \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)->insert($data);
+        try {
+            \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)->insert($data);
+        } catch (\Exception $e) {
+            $errorInfo = isset($e->errorInfo) && is_array($e->errorInfo) ? $e->errorInfo : array();
+            if ((int) ($errorInfo[1] ?? 0) === 1062 || (string) $e->getCode() === '23505') {
+                $retryQuery = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+                    ->where('external_order_id', $data['external_order_id']);
+                if (method_exists($retryQuery, 'useWritePdo')) {
+                    $retryQuery->useWritePdo();
+                }
+                $raced = $retryQuery->first();
+                if ($raced) {
+                    unset($data['created_at']);
+                    $this->updateExisting($raced, $data, $now);
+                    return;
+                }
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @param object|array<string, mixed> $existing
+     * @param array<string, mixed>        $data
+     */
+    private function updateExisting($existing, array $data, string $now)
+    {
+        $existingArr = is_array($existing) ? $existing : get_object_vars($existing);
+        $existingStatus = isset($existingArr['status']) ? (string) $existingArr['status'] : '';
+
+        // A stale 'creating' intent write must never overwrite an already-bound or non-creating row.
+        if ($data['status'] === GatewayLink::STATUS_CREATING && $existingStatus !== GatewayLink::STATUS_CREATING) {
+            return;
+        }
+
+        // Never downgrade a final status back to a non-final one (e.g. from a late bindCreatedInvoice),
+        // while still allowing paid_late_noted updates on final rows.
+        if (StatusMapper::isFinalStatus($existingStatus) && !StatusMapper::isFinalStatus($data['status'])) {
+            if (array_key_exists('paid_late_noted', $data)) {
+                \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+                    ->where('external_order_id', $data['external_order_id'])
+                    ->update(array(
+                        'paid_late_noted' => $data['paid_late_noted'],
+                        'updated_at' => $now,
+                    ));
+            }
+            return;
+        }
+
+        \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+            ->where('external_order_id', $data['external_order_id'])
+            ->update($data);
     }
 
     public function updateStatus($paymosInvoiceId, $status)
@@ -136,7 +209,7 @@ final class InvoiceStore implements InvoiceStoreInterface
         }
 
         $rows = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
-            ->whereNotIn('status', self::closedStatuses())
+            ->whereNotIn('status', self::nonReconcilableStatuses())
             ->where('created_at', '>=', date('Y-m-d H:i:s', (int) $sinceTimestamp))
             ->orderBy('id', 'desc')
             ->limit((int) $limit)

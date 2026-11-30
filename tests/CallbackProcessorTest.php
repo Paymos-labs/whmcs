@@ -714,3 +714,235 @@ function test_whmcs_adapter_refuses_to_guess_the_invoice_currency()
     }
     assertTrueValue($threw, 'an unknown client currency must throw, never fall back to the Paymos order currency.');
 }
+
+function test_whmcs_callback_holds_non_payable_invoice_statuses_and_allows_payment_pending()
+{
+    foreach (array('Cancelled', 'Draft', 'Refunded', 'Collections', '') as $blockedStatus) {
+        $store = whmcs_store_with_invoice();
+        $adapter = new FakeWhmcsAdapter();
+        $adapter->invoices[42]['status'] = $blockedStatus;
+        $event = whmcs_invoice_event('evt_status_' . ($blockedStatus === '' ? 'empty' : strtolower($blockedStatus)), 'invoice.paid', 'paid');
+        $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+            new HttpResponse(200, json_encode($event['data']), array()),
+        )));
+        $body = json_encode($event);
+        $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client) {
+            return $client;
+        }))->handle($body, whmcs_signed_header('whsec_sandbox', $body, time()), whmcs_gateway_params());
+
+        assertSameValue(400, $result->statusCode(), 'Non-payable status "' . $blockedStatus . '" must hold for review (400).');
+        assertSameValue(0, count($adapter->payments), 'Non-payable status "' . $blockedStatus . '" must never call addInvoicePayment.');
+        assertSameValue('created', $store->findByWhmcsInvoiceId(42)['status'], 'Held status must not mark snapshot paid.');
+        $expectedLabel = 'Manual review: WHMCS invoice status is ' . ($blockedStatus === '' ? 'unknown' : strtolower($blockedStatus));
+        assertSameValue($expectedLabel, $adapter->logs[count($adapter->logs) - 2]['status'], 'Review log must record exact WHMCS invoice status.');
+    }
+
+    // Payment Pending IS an allowed open payable status.
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $adapter->invoices[42]['status'] = 'Payment Pending';
+    $event = whmcs_invoice_event('evt_status_pending', 'invoice.paid', 'paid');
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(200, json_encode($event['data']), array()),
+    )));
+    $body = json_encode($event);
+    $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client) {
+        return $client;
+    }))->handle($body, whmcs_signed_header('whsec_sandbox', $body, time()), whmcs_gateway_params());
+
+    assertSameValue(200, $result->statusCode(), 'Payment Pending invoice must allow automatic payment booking.');
+    assertSameValue(1, count($adapter->payments), 'Payment Pending invoice must book payment once.');
+}
+
+function test_whmcs_callback_handles_deleted_invoice_without_calling_dying_check_invoice_id()
+{
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    unset($adapter->invoices[42]);
+    $adapter->callbackHelpersDie = true;
+    $events = new InMemoryEventStore();
+
+    $body = json_encode(whmcs_invoice_event('evt_deleted_whmcs', 'invoice.paid', 'paid'));
+    $sig = whmcs_signed_header('whsec_sandbox', $body, time());
+    $processor = new CallbackProcessor($adapter, $store, $events);
+
+    $first = $processor->handle($body, $sig, whmcs_gateway_params());
+    assertSameValue(200, $first->statusCode(), 'Deleted WHMCS invoice webhook must return 200 cleanly without dying.');
+    assertSameValue(0, count($adapter->payments), 'Deleted WHMCS invoice must not record payment.');
+    assertSameValue(PaymosWhmcs\InvoiceStore::STATUS_WHMCS_INVOICE_MISSING, $store->findByWhmcsInvoiceId(42)['status'], 'Deleted WHMCS invoice row must be marked missing.');
+    assertSameValue('Callback: WHMCS invoice not found', $adapter->logs[0]['status'], 'Deleted WHMCS invoice must log event payload.');
+
+    $second = $processor->handle($body, $sig, whmcs_gateway_params());
+    assertTrueValue($second->isDuplicate(), 'Deleted invoice event must be committed so redeliveries are deduplicated.');
+}
+
+function test_whmcs_cross_mode_webhook_and_reconciler_resolve_row_and_event_environment()
+{
+    // Admin mode is LIVE with NO live credentials configured, while a SANDBOX webhook arrives.
+    PaymosWhmcs\Config::useConfigForTests(array(
+        'environments' => array(
+            'sandbox' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_test_only',
+                'api_secret' => 'sk_test_only',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_sandbox_only',
+            ),
+        ),
+    ));
+
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $event = whmcs_invoice_event('evt_cross_mode', 'invoice.paid', 'paid');
+    $client = new Client(new ClientConfig('pk_test_only', 'sk_test_only', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(200, json_encode($event['data']), array()),
+    )));
+    $body = json_encode($event);
+    $params = array('paymentmethod' => 'paymosgateway', 'mode' => 'live');
+
+    $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function ($env) use ($client) {
+        assertSameValue('sandbox', $env, 'CallbackProcessor must resolve client for the event environment, not admin mode.');
+        return $client;
+    }))->handle($body, whmcs_signed_header('whsec_sandbox_only', $body, time()), $params);
+
+    assertSameValue(200, $result->statusCode(), 'Sandbox webhook must succeed even when admin mode is live without live credentials.');
+    assertSameValue(1, count($adapter->payments), 'Cross-mode webhook must book payment.');
+
+    // Verify Config::fromParamsForAnyEnvironment() + direct client() resolution on both CallbackProcessor & Reconciler.
+    $cbClientMethod = new ReflectionMethod(CallbackProcessor::class, 'client');
+    if (\PHP_VERSION_ID < 80100) { $cbClientMethod->setAccessible(true); }
+    $cbClient = $cbClientMethod->invoke(new CallbackProcessor($adapter, $store, new InMemoryEventStore()), 'sandbox', $params);
+    assertTrueValue($cbClient instanceof Client, 'CallbackProcessor::client() must build sandbox Client even when mode=live is unconfigured.');
+
+    $recClientMethod = new ReflectionMethod(PaymosWhmcs\Reconciler::class, 'client');
+    if (\PHP_VERSION_ID < 80100) { $recClientMethod->setAccessible(true); }
+    $recClient = $recClientMethod->invoke(new PaymosWhmcs\Reconciler($store, $adapter), 'sandbox', $params);
+    assertTrueValue($recClient instanceof Client, 'Reconciler::client() must build sandbox Client even when mode=live is unconfigured.');
+}
+
+function test_whmcs_callback_rejects_missing_is_test_and_passes_env_and_invoice_id_to_reverse_verifier()
+{
+    // 1. Missing is_test (null) must be rejected fail-closed.
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $eventMissingTest = whmcs_invoice_event('evt_missing_istest', 'invoice.paid', 'paid');
+    unset($eventMissingTest['data']['is_test']);
+    $body = json_encode($eventMissingTest);
+    $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))->handle(
+        $body,
+        whmcs_signed_header('whsec_sandbox', $body, time()),
+        whmcs_gateway_params()
+    );
+    assertSameValue(400, $res->statusCode(), 'Webhook missing boolean is_test must be rejected.');
+    assertSameValue(0, count($adapter->payments), 'Missing is_test must not record payment.');
+
+    // 2. applyTrustedInvoice() must also enforce assertPayloadEnvironment().
+    $threwEnv = false;
+    try {
+        $badInvoice = $eventMissingTest['data'];
+        $badInvoice['is_test'] = false; // live flag for sandbox row
+        (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))
+            ->applyTrustedInvoice($badInvoice, $store->findByExternalOrderId('whmcs_42_0'), whmcs_gateway_params(), time());
+    } catch (RuntimeException $e) {
+        $threwEnv = true;
+    }
+    assertTrueValue($threwEnv, 'applyTrustedInvoice() must reject mismatched is_test environment.');
+
+    // 3. Reverse verifier must reject API response whose is_test disagrees with environment.
+    $store2 = whmcs_store_with_invoice();
+    $adapter2 = new FakeWhmcsAdapter();
+    $eventValid = whmcs_invoice_event('evt_reverse_env_mismatch', 'invoice.paid', 'paid');
+    $apiWrongEnv = $eventValid['data'];
+    $apiWrongEnv['is_test'] = false;
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(200, json_encode($apiWrongEnv), array()),
+    )));
+    $body2 = json_encode($eventValid);
+    $res2 = (new CallbackProcessor($adapter2, $store2, new InMemoryEventStore(), static function () use ($client) {
+        return $client;
+    }))->handle($body2, whmcs_signed_header('whsec_sandbox', $body2, time()), whmcs_gateway_params());
+    assertSameValue(400, $res2->statusCode(), 'Reverse verifier must reject API is_test mismatch.');
+    assertSameValue(0, count($adapter2->payments), 'Reverse verifier environment mismatch must not credit payment.');
+}
+
+function test_whmcs_callback_logs_storage_exception_cause_without_leaking_in_http_body()
+{
+    $adapter = new FakeWhmcsAdapter();
+    $adapter->lockError = new PaymosWhmcs\InfrastructureException(
+        'WHMCS storage failed.',
+        0,
+        new PDOException('SQLSTATE[HY000]: inner cause secret')
+    );
+    $body = json_encode(whmcs_invoice_event('evt_cause_log', 'invoice.paid', 'paid'));
+    $result = (new CallbackProcessor($adapter, whmcs_store_with_invoice(), new InMemoryEventStore()))->handle(
+        $body,
+        whmcs_signed_header('whsec_sandbox', $body, time()),
+        whmcs_gateway_params()
+    );
+
+    assertSameValue(500, $result->statusCode(), 'Storage failure returns 500.');
+    assertSameValue('Processing failed', $result->body(), 'HTTP body must never leak underlying PDO message.');
+    assertSameValue('SQLSTATE[HY000]: inner cause secret', $adapter->logs[0]['data']['cause'], 'Admin gateway log must include previous exception message.');
+}
+
+function test_whmcs_callback_aborts_payment_when_invoice_lock_is_lost_during_reverse_verify()
+{
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $event = whmcs_invoice_event('evt_lock_lost', 'invoice.paid', 'paid');
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(200, json_encode($event['data']), array()),
+    )));
+    $body = json_encode($event);
+    $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client, $adapter) {
+        // Simulate losing the MySQL session lock while reverse verification is in flight.
+        $adapter->lockOwned = false;
+        return $client;
+    }))->handle($body, whmcs_signed_header('whsec_sandbox', $body, time()), whmcs_gateway_params());
+
+    assertSameValue(500, $result->statusCode(), 'Lost lock before addInvoicePayment must fail closed with 500 for retry.');
+    assertSameValue(0, count($adapter->payments), 'Lost lock must abort before calling addInvoicePayment.');
+}
+
+function test_whmcs_callback_rejects_negative_and_non_finite_fee_or_rate()
+{
+    $cases = array(
+        array('currency' => 'USD', 'fee' => '-2.50'),
+        array('currency' => 'USDT', 'fee' => '-1.00', 'exchange_rate' => '1'),
+        array('currency' => 'USDT', 'fee' => '1.00', 'exchange_rate' => '-1'),
+        array('currency' => 'USD', 'fee' => '1e400'),
+        array('currency' => 'USDT', 'fee' => '1e308', 'exchange_rate' => '1e308'),
+    );
+    foreach ($cases as $idx => $paymentData) {
+        $store = whmcs_store_with_invoice();
+        $adapter = new FakeWhmcsAdapter();
+        $event = whmcs_invoice_event('evt_bad_fee_' . $idx, 'invoice.paid', 'paid', array(
+            'data' => array('payment' => $paymentData),
+        ));
+        $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+            new HttpResponse(200, json_encode($event['data']), array()),
+        )));
+        $body = json_encode($event);
+        $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function () use ($client) {
+            return $client;
+        }))->handle($body, whmcs_signed_header('whsec_sandbox', $body, time()), whmcs_gateway_params());
+
+        assertSameValue(200, $res->statusCode(), 'Case ' . $idx . ': payment still applies with safe zero fee.');
+        assertSameValue('0.00', $adapter->payments[0]['fee'], 'Case ' . $idx . ': negative or non-finite fee/rate must book 0.00.');
+    }
+}
+
+function test_whmcs_callback_trims_or_defaults_empty_paymentmethod_gateway_name()
+{
+    foreach (array('   ' => 'paymosgateway', '' => 'paymosgateway', '  paymosgateway  ' => 'paymosgateway') as $raw => $expected) {
+        $store = whmcs_store_with_invoice();
+        $adapter = new FakeWhmcsAdapter();
+        $body = json_encode(whmcs_invoice_event('evt_gw_' . md5($raw), 'invoice.confirming', 'confirming'));
+        (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))->handle(
+            $body,
+            whmcs_signed_header('whsec_sandbox', $body, time()),
+            whmcs_gateway_params(array('paymentmethod' => $raw))
+        );
+        assertSameValue($expected, $adapter->logs[0]['gateway'], 'paymentmethod "' . $raw . '" must normalize to "' . $expected . '".');
+    }
+}

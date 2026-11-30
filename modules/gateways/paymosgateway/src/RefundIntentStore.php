@@ -17,9 +17,21 @@ use Paymos\Plugin\VerifiedRefund;
 final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateStoreInterface
 {
     public const TABLE = 'mod_paymos_refund_intents';
+    public const FINALITY_WINDOW_SECONDS = 259200; // 72 hours
+    public const NEXT_CHECK_NONE = PHP_INT_MAX;
+
+    /** @var array<string, bool> */
+    private static $installedConnections = array();
+
     private $pdo;
     private $paymentKey;
+    private $lockName;
     private $depth = 0;
+
+    public static function resetInstallCacheForTests()
+    {
+        self::$installedConnections = array();
+    }
 
     public function __construct($pdo = null)
     {
@@ -39,25 +51,36 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
 
     public function install()
     {
-        if ($this->database()->inTransaction()) {
+        $pdo = $this->database();
+        if ($pdo->inTransaction()) {
             throw new \RuntimeException('refund_schema_transaction_conflict');
         }
-        $this->execute('CREATE TABLE IF NOT EXISTS ' . self::TABLE . ' (
-            operation_id varchar(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
-            installation_id varchar(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            request_token varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            external_order_id varchar(200) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            native_payment_key varchar(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-            withdrawal_id varchar(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
-            payload longtext NOT NULL, version bigint unsigned NOT NULL,
-            created_at bigint unsigned NOT NULL, next_check bigint unsigned NOT NULL,
-            UNIQUE KEY request_token (installation_id, request_token),
-            UNIQUE KEY external_order_id (external_order_id), UNIQUE KEY withdrawal_id (withdrawal_id),
-            KEY payment_key (native_payment_key), KEY due (next_check, operation_id)
-        ) ENGINE=InnoDB');
+        $pdoHash = is_object($pdo) ? spl_object_hash($pdo) : '';
+        if ($pdoHash !== '' && isset(self::$installedConnections[$pdoHash])) {
+            return;
+        }
         $status = $this->rows('SHOW TABLE STATUS WHERE Name = ?', array(self::TABLE));
+        if (count($status) === 0) {
+            $this->execute('CREATE TABLE IF NOT EXISTS ' . self::TABLE . ' (
+                operation_id varchar(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+                installation_id varchar(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                request_token varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                external_order_id varchar(200) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                native_payment_key varchar(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                withdrawal_id varchar(128) CHARACTER SET ascii COLLATE ascii_bin NULL,
+                payload longtext NOT NULL, version bigint unsigned NOT NULL,
+                created_at bigint unsigned NOT NULL, next_check bigint unsigned NOT NULL,
+                UNIQUE KEY request_token (installation_id, request_token),
+                UNIQUE KEY external_order_id (external_order_id), UNIQUE KEY withdrawal_id (withdrawal_id),
+                KEY payment_key (native_payment_key), KEY due (next_check, operation_id)
+            ) ENGINE=InnoDB');
+            $status = $this->rows('SHOW TABLE STATUS WHERE Name = ?', array(self::TABLE));
+        }
         if (count($status) !== 1 || strcasecmp($status[0]['Engine'] ?? '', 'InnoDB') !== 0) {
             throw new \RuntimeException('refund_transactional_table_required');
+        }
+        if ($pdoHash !== '') {
+            self::$installedConnections[$pdoHash] = true;
         }
     }
 
@@ -96,24 +119,30 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
             $this->assertOwned();
             return $action();
         }
-        $name = 'paymos-whmcs-invoice:' . $paymentKey;
+        $name = WhmcsAdapter::invoiceLockName($this->database(), $paymentKey);
         if ((int) $this->execute('SELECT GET_LOCK(?, 10)', array($name))->fetchColumn() !== 1) {
             throw new \Paymos\Exception\EventInProgressException('refund_payment_busy');
         }
         $this->paymentKey = $paymentKey;
+        $this->lockName = $name;
         try {
             return $action();
         } finally {
             $this->paymentKey = null;
-            $this->execute('SELECT RELEASE_LOCK(?)', array($name));
+            $this->lockName = null;
+            try {
+                $this->execute('SELECT RELEASE_LOCK(?)', array($name));
+            } catch (\Throwable $releaseError) {
+                // Preserve the original result or exception if releasing the lock fails.
+            }
         }
     }
 
     public function assertOwned()
     {
-        if ($this->paymentKey === null
+        if ($this->paymentKey === null || $this->lockName === null
             || (int) $this->execute('SELECT IS_USED_LOCK(?) = CONNECTION_ID()',
-                array('paymos-whmcs-invoice:' . $this->paymentKey))->fetchColumn() !== 1) {
+                array($this->lockName))->fetchColumn() !== 1) {
             throw new \RuntimeException('refund_payment_lock_lost');
         }
     }
@@ -215,6 +244,33 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
     public function forPayment(string $paymentKey): array
     {
         return $this->intents('native_payment_key = ? ORDER BY created_at, operation_id', array($paymentKey));
+    }
+
+    /**
+     * Read-only lookup for admin panel rendering before the refund table exists.
+     *
+     * @return array<int, RefundIntent>
+     */
+    public function forPaymentIfInstalled(string $paymentKey): array
+    {
+        try {
+            return $this->forPayment($paymentKey);
+        } catch (\PDOException $error) {
+            $errorInfo = isset($error->errorInfo) && is_array($error->errorInfo) ? $error->errorInfo : array();
+            if ((string) $error->getCode() === '42S02' || (int) ($errorInfo[1] ?? 0) === 1146) {
+                return array();
+            }
+            throw $error;
+        } catch (\RuntimeException $error) {
+            if ($error->getMessage() === 'refund_database_failed'
+                && is_object($this->pdo) && method_exists($this->pdo, 'errorInfo')) {
+                $info = $this->pdo->errorInfo();
+                if (is_array($info) && ((string) ($info[0] ?? '') === '42S02' || (int) ($info[1] ?? 0) === 1146)) {
+                    return array();
+                }
+            }
+            throw $error;
+        }
     }
 
     public function bindWithdrawal(string $operationId, string $id): string
@@ -344,9 +400,27 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         $this->transaction(function () use ($operationId, $now) {
             $intent = $this->getIntent($operationId);
             $data = $intent->toArray();
-            $historical = in_array($intent->cashState(), array('completed', 'failed', 'cancelled', 'review'), true);
+            $cashState = $intent->cashState();
+            $projectionState = $intent->projectionState();
             $changes = array('checks' => $data['checks'] + 1);
-            if (!$historical && $now - $data['created_at'] > 86400) {
+
+            // Terminal failed/cancelled intents never change again; stop polling indefinitely.
+            if (in_array($cashState, array(RefundStates::FAILED, RefundStates::CANCELLED), true)
+                && $projectionState !== RefundStates::NATIVE_REVIEW) {
+                $this->save($intent, $changes, self::NEXT_CHECK_NONE);
+                return;
+            }
+
+            // Stop re-checking completed & applied refunds past the finality window (72h).
+            if ($cashState === RefundStates::COMPLETED
+                && $projectionState === RefundStates::PROJECTION_APPLIED
+                && ($now - (int) $data['created_at']) >= self::FINALITY_WINDOW_SECONDS) {
+                $this->save($intent, $changes, self::NEXT_CHECK_NONE);
+                return;
+            }
+
+            $historical = in_array($cashState, array(RefundStates::COMPLETED, RefundStates::REVIEW), true);
+            if (!$historical && ($now - (int) $data['created_at']) > 86400) {
                 $changes += array('projection_state' => RefundStates::NATIVE_REVIEW, 'review_reason' => 'refund_unresolved_over_24h');
                 $historical = true;
             }

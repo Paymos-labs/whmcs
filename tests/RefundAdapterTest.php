@@ -20,9 +20,13 @@ final class WhmcsRefundDatabase
 {
     public $intents = array();
     public $configuration = array('PaymosRefundInstallationV1' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    public $databaseName = 'whmcs_refund_unit';
     public $lock;
     public $owned = true;
     public $commits = 0;
+    public $createTableCalls = 0;
+    public $tableExists = true;
+    public $releaseError = null;
     private $snapshot;
 
     public function prepare($sql) { return new WhmcsRefundStatement($this, preg_replace('/\s+/', ' ', trim($sql))); }
@@ -49,12 +53,16 @@ final class WhmcsRefundStatement
         $sql = $this->sql;
         $this->rows = array();
         $this->count = 0;
-        if (strpos($sql, 'CREATE TABLE') === 0) { return true; }
-        if (strpos($sql, 'SHOW TABLE STATUS') === 0) { $this->rows = array(array('Engine' => 'InnoDB')); return true; }
+        if (strpos($sql, 'SELECT DATABASE()') === 0) { $this->rows = array(array($this->db->databaseName)); return true; }
+        if (strpos($sql, 'CREATE TABLE') === 0) { $this->db->createTableCalls++; $this->db->tableExists = true; return true; }
+        if (strpos($sql, 'SHOW TABLE STATUS') === 0) { $this->rows = $this->db->tableExists ? array(array('Engine' => 'InnoDB')) : array(); return true; }
         if (strpos($sql, 'SELECT GET_LOCK') === 0) {
             $this->db->lock = $values[0]; $this->rows = array(array(1)); return true;
         }
-        if (strpos($sql, 'SELECT RELEASE_LOCK') === 0) { $this->db->lock = null; return true; }
+        if (strpos($sql, 'SELECT RELEASE_LOCK') === 0) {
+            if ($this->db->releaseError !== null) { throw $this->db->releaseError; }
+            $this->db->lock = null; return true;
+        }
         if (strpos($sql, 'SELECT IS_USED_LOCK') === 0) {
             $this->rows = array(array((int) ($this->db->owned && $this->db->lock === $values[0]))); return true;
         }
@@ -1009,6 +1017,287 @@ function test_whmcs_refund_native_entry_logs_failure_reason_when_cash_failed()
             \WHMCS\User\Admin::reset();
         }
     }
+}
+
+function test_whmcs_refund_accepts_int_and_float_amounts_and_normalizes_currency_case()
+{
+    $previousLocale = setlocale(LC_NUMERIC, '0');
+    setlocale(LC_NUMERIC, 'de_DE.UTF-8', 'de_DE', 'German_Germany.1252');
+    try {
+        foreach (array(100, 100.0, '100.00') as $amountInput) {
+            $f = whmcs_refund_fixture();
+            $f->native->snapshot['currency'] = ' usd ';
+            $f->native->snapshot['mapping']['currency'] = 'usd';
+            $input = whmcs_refund_input('full') + array(
+                'amount' => $amountInput,
+                'currency' => 'usd',
+                'transid' => 'paymos_inv_123_evt_paid',
+            );
+            $intent = $f->adapter->submit($input);
+            assertSameValue(RefundStates::CREATED, $intent->cashState(), 'int/float amount and lowercase currency must be accepted.');
+            assertSameValue('USD', $intent->fullDraft()['currency'], 'draft currency must be normalized to uppercase.');
+            whmcs_refund_complete($f, $intent);
+            assertSameValue('Refunded', $f->native->snapshot['invoice']['status'], 'completed refund with lowercase snapshot currency must project.');
+        }
+
+        // Non-finite floats (INF / NAN) must fail closed.
+        foreach (array(INF, -INF, NAN) as $badFloat) {
+            $fBad = whmcs_refund_fixture();
+            whmcs_refund_throws(static function () use ($fBad, $badFloat) {
+                $fBad->adapter->submit(whmcs_refund_input('full') + array('amount' => $badFloat));
+            }, 'refund_partial_or_changed_payment');
+        }
+    } finally {
+        if (is_string($previousLocale)) {
+            setlocale(LC_NUMERIC, $previousLocale);
+        }
+    }
+}
+
+function test_whmcs_refund_snapshot_selects_paid_mapping_over_newer_creating_or_failed_rows()
+{
+    $pdo = new class {
+        public function inTransaction() { return false; }
+        public function prepare($sql)
+        {
+            $sql = preg_replace('/\s+/', ' ', trim((string) $sql));
+            return new class($sql) {
+                private $sql;
+                private $rows = array();
+                public function __construct($sql) { $this->sql = $sql; }
+                public function execute(array $values = array())
+                {
+                    if (strpos($this->sql, 'SELECT i.*, c.code AS currency') === 0) {
+                        $this->rows = array(array(
+                            'id' => 42, 'userid' => 77, 'paymentmethod' => 'paymosgateway',
+                            'status' => 'Paid', 'total' => '100.00', 'credit' => '0.00', 'currency' => 'usd',
+                        ));
+                    } elseif (strpos($this->sql, 'SELECT * FROM mod_paymos_invoices') === 0) {
+                        // Ordered id DESC: newer creating/create_failed rows appear BEFORE the paid row.
+                        $this->rows = array(
+                            array('id' => 3, 'whmcs_invoice_id' => 42, 'paymos_invoice_id' => 'pending:whmcs_42_2', 'status' => 'create_failed', 'amount' => '100.00', 'currency' => 'USD'),
+                            array('id' => 2, 'whmcs_invoice_id' => 42, 'paymos_invoice_id' => 'pending:whmcs_42_1', 'status' => 'creating', 'amount' => '100.00', 'currency' => 'USD'),
+                            array('id' => 1, 'whmcs_invoice_id' => 42, 'paymos_invoice_id' => 'inv_paid_real', 'status' => 'paid_over', 'amount' => '100.00', 'currency' => 'USD'),
+                        );
+                    } elseif (strpos($this->sql, 'SELECT * FROM tblaccounts') === 0) {
+                        $this->rows = array(array(
+                            'id' => 1, 'userid' => 77, 'invoiceid' => 42, 'gateway' => 'paymosgateway',
+                            'transid' => 'paymos_inv_paid_real_evt_1', 'amountin' => '100.00', 'amountout' => '0.00',
+                        ));
+                    }
+                    return true;
+                }
+                public function fetchAll($mode) { return $this->rows; }
+            };
+        }
+    };
+
+    $store = new RefundIntentStore($pdo);
+    $adapter = new RefundAdapter(array(), $store, null, null, static function () { return array(); }, static function () {});
+    $method = new ReflectionMethod($adapter, 'nativeCall');
+    if (\PHP_VERSION_ID < 80100) { $method->setAccessible(true); }
+    $snapshot = $method->invoke($adapter, 'snapshot', array('invoiceid' => 42));
+
+    assertSameValue('inv_paid_real', $snapshot['mapping']['paymos_invoice_id'], 'snapshot must pick the paid mapping row matching tblaccounts, not newer creating/create_failed rows.');
+    assertSameValue('USD', $snapshot['currency'], 'snapshot currency must be normalized to uppercase.');
+}
+
+function test_whmcs_refund_retires_terminal_and_finalized_intents_and_prioritizes_active_with_pagination()
+{
+    // 1. Terminal failed/cancelled intents get NEXT_CHECK_NONE and stop appearing in listDue().
+    $fFail = whmcs_refund_fixture();
+    $fFail->server->refuse = true;
+    $failed = $fFail->adapter->submit(whmcs_refund_input('full'));
+    assertSameValue(RefundStates::FAILED, $failed->cashState(), 'refused intent is failed.');
+    $fFail->store->withPaymentLock('42', static function () use ($fFail, $failed) {
+        $fFail->store->defer($failed->operationId(), time() + 120);
+    });
+    assertSameValue(RefundIntentStore::NEXT_CHECK_NONE, $fFail->db->intents[$failed->operationId()]['next_check'], 'terminal failed intent must retire from polling.');
+    assertSameValue(0, count($fFail->store->listDue(new DateTimeImmutable('@' . (time() + 1000000)), 100, null)->items()), 'retired failed intent must never be listed as due.');
+
+    // 2. Completed & applied intent retires after 72h finality window.
+    $fDone = whmcs_refund_fixture();
+    $done = $fDone->adapter->submit(whmcs_refund_input('full'));
+    whmcs_refund_complete($fDone, $done);
+    $createdAt = (int) $done->toArray()['created_at'];
+    $fDone->store->withPaymentLock('42', static function () use ($fDone, $done, $createdAt) {
+        $fDone->store->defer($done->operationId(), $createdAt + 86400);
+    });
+    assertTrueValue($fDone->db->intents[$done->operationId()]['next_check'] < RefundIntentStore::NEXT_CHECK_NONE, 'completed intent within 72h stays scheduled once per day.');
+    $fDone->store->withPaymentLock('42', static function () use ($fDone, $done, $createdAt) {
+        $fDone->store->defer($done->operationId(), $createdAt + RefundIntentStore::FINALITY_WINDOW_SECONDS + 1);
+    });
+    assertSameValue(RefundIntentStore::NEXT_CHECK_NONE, $fDone->db->intents[$done->operationId()]['next_check'], 'completed & applied intent past 72h finality window must retire.');
+
+    // 3. Pagination via nextCursor() prioritizes active intents on page 2 ahead of >100 historical rows on page 1.
+    $fPage = whmcs_refund_fixture();
+    $now = time();
+    for ($i = 0; $i < 105; $i++) {
+        $opId = sprintf('00000000-0000-4000-8000-%012d', $i + 1);
+        $histIntent = new RefundIntent(array(
+            'operation_id' => $opId,
+            'request_token' => sprintf('10000000-0000-4000-8000-%012d', $i + 1),
+            'installation_id' => $fPage->store->installationId(),
+            'platform' => 'whmcs',
+            'native_payment_key' => '42',
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'environment' => 'sandbox',
+            'mode' => RefundStates::OVERPAYMENT,
+            'withdrawal_id' => 'wd_hist_' . $i,
+            'cash_state' => RefundStates::COMPLETED,
+            'projection_state' => RefundStates::PROJECTION_APPLIED,
+            'created_at' => $now - 3600,
+            'checks' => 1,
+            'version' => 1,
+        ));
+        $payload = $histIntent->toArray();
+        $fPage->db->intents[$opId] = array(
+            'operation_id' => $opId,
+            'installation_id' => $payload['installation_id'],
+            'request_token' => $payload['request_token'],
+            'external_order_id' => $histIntent->externalOrderId(),
+            'native_payment_key' => '42',
+            'withdrawal_id' => $payload['withdrawal_id'],
+            'payload' => json_encode($payload),
+            'version' => 1,
+            'created_at' => $now - 3600,
+            'next_check' => 0,
+        );
+    }
+    // Insert one ACTIVE intent whose operation_id sorts AFTER all 105 historical rows (on page 2!).
+    $activeOp = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    $activeIntent = new RefundIntent(array(
+        'operation_id' => $activeOp,
+        'request_token' => '20000000-0000-4000-8000-000000000001',
+        'installation_id' => $fPage->store->installationId(),
+        'platform' => 'whmcs',
+        'native_payment_key' => '42',
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'environment' => 'sandbox',
+        'mode' => RefundStates::OVERPAYMENT,
+        'withdrawal_id' => 'wd_active_page2',
+        'cash_state' => RefundStates::PROCESSING,
+        'projection_state' => RefundStates::PROJECTION_NONE,
+        'created_at' => $now - 60,
+        'checks' => 0,
+        'version' => 1,
+    ));
+    $activeExt = $activeIntent->externalOrderId();
+    $fPage->server->refunds[$activeExt] = array(
+        'withdrawal_id' => 'wd_active_page2',
+        'invoice_id' => 'inv_123',
+        'mode' => 'overpayment',
+        'external_order_id' => $activeExt,
+        'status' => 'completed',
+        'is_test' => true,
+        'project_id' => 'prj_123',
+        'amount' => '20',
+        'currency' => 'USDT',
+        'network' => 'TRC20',
+        'first_sender' => 'TFirstSender',
+        'created_at' => $now,
+    );
+    $activePayload = $activeIntent->toArray();
+    $fPage->db->intents[$activeOp] = array(
+        'operation_id' => $activeOp,
+        'installation_id' => $activePayload['installation_id'],
+        'request_token' => $activePayload['request_token'],
+        'external_order_id' => $activeExt,
+        'native_payment_key' => '42',
+        'withdrawal_id' => 'wd_active_page2',
+        'payload' => json_encode($activePayload),
+        'version' => 1,
+        'created_at' => $now - 60,
+        'next_check' => 0,
+    );
+
+    // Run with budget=1: MUST paginate past page 1 and process the active intent on page 2 first!
+    $processed = $fPage->adapter->run($now, 1);
+    assertSameValue(1, $processed, 'run() with budget=1 must process exactly 1 intent.');
+    $afterActive = $fPage->store->getIntent($activeOp);
+    assertSameValue(RefundStates::COMPLETED, $afterActive->cashState(), 'active intent from page 2 must be prioritized ahead of 105 historical rows.');
+    assertSameValue(RefundStates::PROJECTION_APPLIED, $afterActive->projectionState(), 'prioritized active intent must complete projection.');
+}
+
+function test_whmcs_refund_panel_is_lock_free_handles_missing_table_escapes_attrs_and_injects_csrf()
+{
+    // 1. panel() must NOT acquire GET_LOCK and must gracefully return empty history when refund table is absent (42S02).
+    $lockFreePdo = new class {
+        public $getLockCalls = 0;
+        public function inTransaction() { return false; }
+        public function prepare($sql)
+        {
+            $sql = preg_replace('/\s+/', ' ', trim((string) $sql));
+            if (strpos($sql, 'SELECT GET_LOCK') === 0) {
+                $this->getLockCalls++;
+                throw new RuntimeException('panel() must never acquire GET_LOCK');
+            }
+            if (strpos($sql, 'SELECT payload FROM ' . RefundIntentStore::TABLE) === 0) {
+                $e = new PDOException('Table mod_paymos_refund_intents does not exist');
+                $e->errorInfo = array('42S02', 1146, 'Base table or view not found');
+                $prop = new ReflectionProperty(Exception::class, 'code');
+                if (\PHP_VERSION_ID < 80100) { $prop->setAccessible(true); }
+                $prop->setValue($e, '42S02');
+                throw $e;
+            }
+            throw new RuntimeException('Unexpected SQL: ' . $sql);
+        }
+    };
+    $store = new RefundIntentStore($lockFreePdo);
+    $native = static function ($command) {
+        if ($command === 'snapshot') {
+            return array(
+                'invoice' => array('id' => 42, 'status' => 'Paid'),
+                'mapping' => array('status' => 'paid_over'),
+            );
+        }
+        return array();
+    };
+    $adapter = new RefundAdapter(array(), $store, null, $native, static function () { return array(); }, static function () {});
+    $csrf = 'csrf_token_abc123';
+    $html = $adapter->panel(42, $csrf);
+
+    assertSameValue(0, $lockFreePdo->getLockCalls, 'panel() GET must never call GET_LOCK.');
+    assertContainsValue('data-mode="full"', $html, 'panel() must still render refund buttons when refund table does not exist yet.');
+    assertContainsValue('injectedToken=' . json_encode($csrf), $html, 'panel() must inject server-side CSRF token fallback.');
+    assertContainsValue('||injectedToken', $html, 'panel() JS must fall back to injectedToken when no DOM token input is found.');
+}
+
+function test_whmcs_refund_store_lock_matches_adapter_and_install_avoids_redundant_ddl()
+{
+    $f = whmcs_refund_fixture();
+    $f->db->databaseName = 'shared_whmcs_db';
+    $expectedLock = PaymosWhmcs\WhmcsAdapter::invoiceLockName($f->db, 42);
+    $observedLock = null;
+    $f->store->withPaymentLock('42', static function () use ($f, &$observedLock) {
+        $observedLock = $f->db->lock;
+        $f->store->assertOwned();
+    });
+    assertSameValue($expectedLock, $observedLock, 'RefundIntentStore and WhmcsAdapter must share the exact same DB-namespaced lock name.');
+    assertTrueValue(strlen($observedLock) <= 64, 'RefundIntentStore lock name must be <= 64 chars.');
+
+    // RELEASE_LOCK failure in finally must not mask the return value.
+    $f->db->releaseError = new RuntimeException('Connection lost on RELEASE_LOCK');
+    $val = $f->store->withPaymentLock('42', static function () { return 'still_ok'; });
+    assertSameValue('still_ok', $val, 'RELEASE_LOCK failure in finally must be swallowed safely.');
+    $f->db->releaseError = null;
+
+    // install() skips CREATE TABLE when table already exists and memoizes per PDO connection.
+    RefundIntentStore::resetInstallCacheForTests();
+    $f->db->tableExists = true;
+    $f->db->createTableCalls = 0;
+    $f->store->install();
+    assertSameValue(0, $f->db->createTableCalls, 'install() must not execute CREATE TABLE when SHOW TABLE STATUS finds the table.');
+
+    // When table does NOT exist, install() runs CREATE TABLE once, then memoizes.
+    RefundIntentStore::resetInstallCacheForTests();
+    $f->db->tableExists = false;
+    $f->store->install();
+    assertSameValue(1, $f->db->createTableCalls, 'install() creates the table once when absent.');
+    $f->store->install();
+    assertSameValue(1, $f->db->createTableCalls, 'second install() on same PDO is memoized.');
 }
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {

@@ -25,7 +25,7 @@ function test_whmcs_gateway_link_creates_paymos_invoice_and_stores_snapshot()
 
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     assertContainsValue('https://checkout.paymos.test/inv_123', $html, 'payment button must redirect to Paymos checkout URL.');
     assertContainsValue('Pay with Paymos', $html, 'payment button must use configured text.');
@@ -92,7 +92,7 @@ function test_whmcs_gateway_link_does_not_use_email_as_client_id()
 
     (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params(array(
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params(array(
         'clientdetails' => array(
             'email' => 'buyer@example.com',
             'firstname' => 'Buyer',
@@ -125,7 +125,7 @@ function test_whmcs_gateway_link_localizes_default_button_for_russian_client()
     )));
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params(array(
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params(array(
         'clientdetails' => array('language' => 'ru-RU'),
     )));
 
@@ -155,7 +155,7 @@ function test_whmcs_gateway_link_reuses_existing_invoice_when_snapshot_matches()
 
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     assertContainsValue('https://checkout.paymos.test/existing', $html, 'matching existing invoice must be reused.');
     assertSameValue(1, count($transport->requests()), 'a reused invoice is checked against the server once.');
@@ -190,7 +190,7 @@ function test_whmcs_gateway_link_renews_invoice_when_amount_changes()
 
     (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     $row = $store->findByWhmcsInvoiceId(42);
     assertSameValue('inv_new', $row['paymos_invoice_id'], 'amount change must create a fresh Paymos invoice.');
@@ -283,7 +283,7 @@ function test_whmcs_gateway_link_renews_an_invoice_that_expired_on_the_server()
 
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     assertContainsValue('https://checkout.paymos.test/fresh', $html, 'an expired invoice must be replaced by a fresh one.');
     $row = $store->findByWhmcsInvoiceId(42);
@@ -313,7 +313,7 @@ function test_whmcs_gateway_link_renews_after_one_read_when_the_invoice_is_alrea
 
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     assertContainsValue('https://checkout.paymos.test/fresh', $html, 'a final invoice must be replaced by a fresh one.');
     assertSameValue(array('GET', 'POST'), array_column($transport->requests(), 'method'), 'one read for paid_late_at, then the create.');
@@ -330,7 +330,7 @@ function test_whmcs_gateway_link_never_renews_a_paid_invoice()
 
     $html = (new GatewayLink($store, static function () use ($client) {
         return $client;
-    }))->render(whmcs_gateway_params());
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
     assertContainsValue('https://checkout.paymos.test/existing', $html, 'a paid invoice keeps its link.');
     assertSameValue(0, count($transport->requests()), 'a paid invoice needs neither a lookup nor a new invoice.');
@@ -351,7 +351,7 @@ function test_whmcs_gateway_link_keeps_an_invoice_the_server_holds_open_past_the
 
         $html = (new GatewayLink($store, static function () use ($client) {
             return $client;
-        }))->render(whmcs_gateway_params());
+        }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
 
         assertContainsValue('https://checkout.paymos.test/existing', $html, $status . ': the open invoice keeps its link.');
         assertSameValue(1, count($transport->requests()), $status . ': one lookup and no new invoice.');
@@ -1386,4 +1386,208 @@ function test_whmcs_gateway_link_reads_paid_late_at_before_replacing_a_final_unp
         assertSameValue('1777978800', $store->findByExternalOrderId('whmcs_42_0')['paid_late_noted'], $amount . ': the marker is kept for later renders.');
         assertSameValue(null, $store->findByExternalOrderId('whmcs_42_1'), $amount . ': no replacement is cut.');
     }
+}
+
+function test_whmcs_gateway_link_serializes_with_invoice_lock_and_protects_bound_and_final_rows()
+{
+    // 1. GatewayLink::render() acquires withInvoiceLock() and propagates InvoiceBusyException.
+    $store = new InMemoryInvoiceStore();
+    $adapter = new FakeWhmcsAdapter();
+    $transport = new MockTransport(array(whmcs_created_response('inv_locked')));
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), $transport);
+
+    (new GatewayLink($store, static function () use ($client) { return $client; }, $adapter))->render(whmcs_gateway_params());
+    assertSameValue(1, $adapter->lockAcquisitions, 'GatewayLink::render() must serialize through withInvoiceLock().');
+
+    $busyAdapter = new FakeWhmcsAdapter();
+    $busyAdapter->lockError = new PaymosWhmcs\InvoiceBusyException('busy');
+    $busyCaught = false;
+    try {
+        (new GatewayLink(new InMemoryInvoiceStore(), static function () use ($client) { return $client; }, $busyAdapter))->render(whmcs_gateway_params());
+    } catch (PaymosWhmcs\InvoiceBusyException $e) {
+        $busyCaught = true;
+    }
+    assertTrueValue($busyCaught, 'Concurrent render must fail with InvoiceBusyException when lock is busy.');
+
+    // 2. InvoiceStore::save() (both Capsule and InMemory) prevents 'creating' overwriting bound rows
+    //    and prevents non-final writes downgrading final statuses.
+    foreach (array(new InMemoryInvoiceStore(), new PaymosWhmcs\InvoiceStore()) as $idx => $s) {
+        FakeWhmcsCapsuleState::reset();
+        $bound = array(
+            'whmcs_invoice_id' => 42,
+            'paymos_invoice_id' => 'inv_bound_' . $idx,
+            'external_order_id' => 'whmcs_42_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'invoice_total' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://checkout.paymos.test/inv_bound',
+            'status' => 'awaiting_client',
+            'renew_count' => 0,
+        );
+        $s->save($bound);
+
+        // Stale creating intent write must NOT overwrite bound row.
+        $s->save(array_merge($bound, array(
+            'paymos_invoice_id' => 'pending:whmcs_42_0',
+            'payment_url' => '',
+            'status' => GatewayLink::STATUS_CREATING,
+        )));
+        $afterCreating = $s->findByExternalOrderId('whmcs_42_0');
+        assertSameValue('awaiting_client', $afterCreating['status'], 'Stale creating write must never overwrite a non-creating row.');
+        assertSameValue('inv_bound_' . $idx, $afterCreating['paymos_invoice_id'], 'Stale creating write must never erase paymos_invoice_id.');
+
+        // Final status must never be downgraded back to created/awaiting_client.
+        foreach (array('paid', 'paid_over', 'expired', 'cancelled', 'underpaid') as $finalStatus) {
+            FakeWhmcsCapsuleState::reset();
+            $finalKey = 'whmcs_99_' . $finalStatus;
+            $finalRow = array_merge($bound, array(
+                'whmcs_invoice_id' => 99,
+                'paymos_invoice_id' => 'inv_' . $finalStatus,
+                'external_order_id' => $finalKey,
+                'status' => $finalStatus,
+            ));
+            $s->save($finalRow);
+            $s->save(array_merge($finalRow, array('status' => 'created')));
+            assertSameValue($finalStatus, $s->findByExternalOrderId($finalKey)['status'], 'save() must never downgrade final status ' . $finalStatus . '.');
+        }
+    }
+
+    // 3. bindCreatedInvoice() preserves local final status if a webhook finalized the row concurrently.
+    $raceStore = new InMemoryInvoiceStore();
+    $intent = array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_race',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'invoice_total' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_race',
+        'status' => 'paid',
+        'renew_count' => 0,
+    );
+    $raceStore->save($intent);
+    $bindMethod = new ReflectionMethod(GatewayLink::class, 'bindCreatedInvoice');
+    if (\PHP_VERSION_ID < 80100) { $bindMethod->setAccessible(true); }
+    $boundResult = $bindMethod->invoke(new GatewayLink($raceStore, null, new FakeWhmcsAdapter()), $intent, array(
+        'invoice_id' => 'inv_race',
+        'status' => 'paid',
+        'payment_url' => 'https://checkout.paymos.test/inv_race',
+    ));
+    assertSameValue('paid', $boundResult['status'], 'bindCreatedInvoice() must preserve existing final status.');
+    assertSameValue('paid', $raceStore->findByExternalOrderId('whmcs_42_0')['status'], 'Stored final status must stay paid.');
+}
+
+function test_whmcs_gateway_link_validates_https_payment_url_and_preserves_query_params_as_hidden_inputs()
+{
+    // 1. Invalid URLs are rejected in bindCreatedInvoice() before storage.
+    $badUrls = array(
+        'http://checkout.paymos.test/inv_1',
+        'javascript:alert(1)',
+        'https://user:pass@checkout.paymos.test/inv_1',
+        "https://checkout.paymos.test/inv_1\r\nX-Bad: 1",
+        'https:///no-host',
+    );
+    foreach ($badUrls as $badUrl) {
+        $store = new InMemoryInvoiceStore();
+        $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+            new HttpResponse(201, json_encode(array(
+                'invoice_id' => 'inv_bad_url',
+                'status' => 'awaiting_client',
+                'payment_url' => $badUrl,
+            )), array()),
+        )));
+        $rejected = false;
+        try {
+            (new GatewayLink($store, static function () use ($client) { return $client; }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
+        } catch (RuntimeException $e) {
+            $rejected = true;
+        }
+        assertTrueValue($rejected, 'Invalid payment_url "' . $badUrl . '" must be rejected.');
+    }
+
+    // 2. Stored non-HTTPS URL is rejected in button().
+    $tamperedStore = new InMemoryInvoiceStore();
+    $tamperedStore->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_tampered',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'javascript:alert(1)',
+        'status' => 'paid',
+        'renew_count' => 0,
+    ));
+    $buttonRejected = false;
+    try {
+        (new GatewayLink($tamperedStore, null, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
+    } catch (RuntimeException $e) {
+        $buttonRejected = true;
+    }
+    assertTrueValue($buttonRejected, 'button() must reject stored non-HTTPS payment_url.');
+
+    // 3. HTTPS URL with query parameters splits them into escaped hidden inputs so GET form keeps them.
+    $qStore = new InMemoryInvoiceStore();
+    $qClient = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+        new HttpResponse(201, json_encode(array(
+            'invoice_id' => 'inv_query',
+            'status' => 'awaiting_client',
+            'payment_url' => 'https://checkout.paymos.test/pay?token=abc%2B1&foo.bar=%22x%22&lang=ru',
+        )), array()),
+    )));
+    $html = (new GatewayLink($qStore, static function () use ($qClient) { return $qClient; }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params());
+    assertContainsValue('action="https://checkout.paymos.test/pay"', $html, 'Form action must strip query string into hidden inputs.');
+    assertContainsValue('<input type="hidden" name="token" value="abc+1">', $html, 'Query param token must be preserved in hidden input.');
+    assertContainsValue('<input type="hidden" name="foo.bar" value="&quot;x&quot;">', $html, 'Query param with dot name and quotes must be preserved and HTML-escaped.');
+    assertContainsValue('<input type="hidden" name="lang" value="ru">', $html, 'Query param lang must be preserved in hidden input.');
+}
+
+function test_whmcs_gateway_link_validates_inputs_and_fails_closed_on_local_api_infrastructure_error()
+{
+    $transport = new MockTransport(array());
+    $client = new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), $transport);
+
+    $invalidCases = array(
+        array('invoiceid' => 0),
+        array('invoiceid' => -5),
+        array('invoiceid' => 'abc'),
+        array('amount' => '0.00'),
+        array('amount' => '-10.00'),
+        array('amount' => 'NAN'),
+        array('amount' => 'INF'),
+        array('currency' => ''),
+        array('currency' => '   '),
+    );
+    foreach ($invalidCases as $idx => $override) {
+        $store = new InMemoryInvoiceStore();
+        $caught = false;
+        try {
+            (new GatewayLink($store, static function () use ($client) { return $client; }, new FakeWhmcsAdapter()))
+                ->render(whmcs_gateway_params($override));
+        } catch (InvalidArgumentException $e) {
+            $caught = true;
+        }
+        assertTrueValue($caught, 'Invalid render params case #' . $idx . ' must throw InvalidArgumentException.');
+        assertSameValue(0, count($transport->requests()), 'Invalid render params must never call Paymos API.');
+    }
+
+    // When localAPI is defined and fails (InfrastructureException), GatewayLink must fail closed
+    // instead of silently bypassing the Convert To For Processing guard or losing invoice_total.
+    $GLOBALS['paymos_whmcs_local_api'] = static function ($command) {
+        return array('result' => 'error', 'message' => 'MySQL server has gone away');
+    };
+    $infraCaught = false;
+    try {
+        (new GatewayLink(new InMemoryInvoiceStore(), static function () use ($client) { return $client; }, new PaymosWhmcs\WhmcsAdapter()))
+            ->render(whmcs_gateway_params());
+    } catch (PaymosWhmcs\InfrastructureException $e) {
+        $infraCaught = true;
+    }
+    assertTrueValue($infraCaught, 'GatewayLink::render() must fail closed with InfrastructureException when localAPI fails.');
+    assertSameValue(0, count($transport->requests()), 'Failed localAPI must send 0 HTTP requests.');
 }

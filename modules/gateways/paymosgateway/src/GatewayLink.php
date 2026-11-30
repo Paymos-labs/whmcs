@@ -7,6 +7,7 @@ namespace PaymosWhmcs;
 use Paymos\Client;
 use Paymos\Exception\ApiException;
 use Paymos\Exception\NotFoundException;
+use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
 use Paymos\Plugin\InvoiceRenewal;
 use Paymos\Plugin\InvoiceReplacement;
@@ -114,73 +115,92 @@ final class GatewayLink
     public function render(array $params)
     {
         $config = Config::fromParams($params);
-        $invoiceId = (int) $this->field($params, 'invoiceid');
-        $amount = $this->amount($this->field($params, 'amount'));
-        $currency = strtoupper($this->field($params, 'currency'));
-        $existing = $this->store->findByWhmcsInvoiceId($invoiceId);
+        $rawInvoiceId = trim($this->field($params, 'invoiceid'));
+        if ($rawInvoiceId === '' || preg_match('/\A[1-9][0-9]*\z/', $rawInvoiceId) !== 1) {
+            throw new \InvalidArgumentException('Paymos WHMCS invoice id must be a positive integer.');
+        }
+        $invoiceId = (int) $rawInvoiceId;
+
+        $rawAmount = trim($this->field($params, 'amount'));
+        $normalizedAmount = AmountGuard::normalizeDecimal($rawAmount);
+        if ($normalizedAmount === null || $normalizedAmount === '0' || $normalizedAmount[0] === '-'
+            || !is_numeric($rawAmount) || !is_finite((float) $rawAmount) || (float) $rawAmount <= 0.0) {
+            throw new \InvalidArgumentException('Paymos WHMCS invoice amount must be a positive finite number.');
+        }
+        $amount = $this->amount($rawAmount);
+
+        $currency = strtoupper(trim($this->field($params, 'currency')));
+        if ($currency === '') {
+            throw new \InvalidArgumentException('Paymos WHMCS invoice currency is required.');
+        }
+
         $buttonText = $this->buttonText($params, $config);
-        if (is_array($existing) && self::isPendingIntent($existing)) {
-            // A previous create may have been accepted by the server while its
-            // response or the local bind was lost (A46-01). Replay that exact
-            // operation first; only the invoice it yields may be replaced.
-            $existing = $this->recoverPendingIntent($params, $existing, $config);
-        }
 
-        // invoice.paid_late marks the row its event names, which may be an older
-        // generation than the latest row: any marked row blocks the invoice.
-        $paidLate = is_array($existing) && !empty($existing['paid_late_noted'])
-            ? $existing
-            : $this->store->findPaidLateByWhmcsInvoiceId($invoiceId);
-        if (is_array($paidLate)) {
-            $this->blockPaidLate($paidLate, 'Paymos invoice was paid late and requires manual review.');
-        }
-
-        $this->assertNoProcessingCurrencyMismatch($invoiceId, $currency);
-
-        if (is_array($existing) && $this->snapshotMatches($existing, $amount, $currency, $config)
-            && $this->keepsExistingInvoice($existing, $config)) {
-            return $this->button($existing['payment_url'], $buttonText);
-        }
-
-        if (is_array($existing) && !self::isFailedCreate($existing)) {
-            $this->closeBeforeReplacing($existing, $config);
-        }
-
-        $renewCount = is_array($existing) && isset($existing['renew_count']) ? ((int) $existing['renew_count'] + 1) : 0;
-        $externalOrderId = 'whmcs_' . $invoiceId . '_' . $renewCount;
-        $whmcsInvoice = $this->fetchWhmcsInvoice($invoiceId);
-        $payload = $this->createPayload($params, $config, $amount, $currency, $externalOrderId, $whmcsInvoice);
-
-        // The operation identity (external_order_id) and every field the server
-        // compares on a repeated key (project, amount, currency, environment) are
-        // stored BEFORE the POST. If its result is lost, the next render replays
-        // exactly this request instead of re-sending the key with a new amount.
-        $intent = array(
-            'whmcs_invoice_id' => $invoiceId,
-            'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
-            'external_order_id' => $externalOrderId,
-            'environment' => $config->environment(),
-            'project_id' => $config->projectId(),
-            'amount' => $amount,
-            'invoice_total' => $this->invoiceTotalFromInvoice($whmcsInvoice),
-            'currency' => $currency,
-            'payment_url' => '',
-            'status' => self::STATUS_CREATING,
-            'renew_count' => $renewCount,
-        );
-        $this->store->save($intent);
-
-        try {
-            $response = $this->client($config)->invoices()->create($payload);
-        } catch (ApiException $e) {
-            if (self::isDefinitiveRejection($e)) {
-                $this->markCreateFailed($intent);
+        return $this->whmcs->withInvoiceLock($invoiceId, function () use ($params, $config, $invoiceId, $amount, $currency, $buttonText) {
+            $existing = $this->store->findByWhmcsInvoiceId($invoiceId);
+            if (is_array($existing) && self::isPendingIntent($existing)) {
+                // A previous create may have been accepted by the server while its
+                // response or the local bind was lost (A46-01). Replay that exact
+                // operation first; only the invoice it yields may be replaced.
+                $existing = $this->recoverPendingIntent($params, $existing, $config);
             }
-            throw $e;
-        }
-        $row = $this->bindCreatedInvoice($intent, $response);
 
-        return $this->button($row['payment_url'], $buttonText);
+            // invoice.paid_late marks the row its event names, which may be an older
+            // generation than the latest row: any marked row blocks the invoice.
+            $paidLate = is_array($existing) && !empty($existing['paid_late_noted'])
+                ? $existing
+                : $this->store->findPaidLateByWhmcsInvoiceId($invoiceId);
+            if (is_array($paidLate)) {
+                $this->blockPaidLate($paidLate, 'Paymos invoice was paid late and requires manual review.');
+            }
+
+            $this->assertNoProcessingCurrencyMismatch($invoiceId, $currency);
+
+            if (is_array($existing) && $this->snapshotMatches($existing, $amount, $currency, $config)
+                && $this->keepsExistingInvoice($existing, $config)) {
+                return $this->button($existing['payment_url'], $buttonText);
+            }
+
+            if (is_array($existing) && !self::isFailedCreate($existing)) {
+                $this->closeBeforeReplacing($existing, $config);
+            }
+
+            $renewCount = is_array($existing) && isset($existing['renew_count']) ? ((int) $existing['renew_count'] + 1) : 0;
+            $externalOrderId = 'whmcs_' . $invoiceId . '_' . $renewCount;
+            $whmcsInvoice = $this->fetchWhmcsInvoice($invoiceId);
+            $payload = $this->createPayload($params, $config, $amount, $currency, $externalOrderId, $whmcsInvoice);
+
+            // The operation identity (external_order_id) and every field the server
+            // compares on a repeated key (project, amount, currency, environment) are
+            // stored BEFORE the POST. If its result is lost, the next render replays
+            // exactly this request instead of re-sending the key with a new amount.
+            $intent = array(
+                'whmcs_invoice_id' => $invoiceId,
+                'paymos_invoice_id' => self::pendingInvoiceId($externalOrderId),
+                'external_order_id' => $externalOrderId,
+                'environment' => $config->environment(),
+                'project_id' => $config->projectId(),
+                'amount' => $amount,
+                'invoice_total' => $this->invoiceTotalFromInvoice($whmcsInvoice),
+                'currency' => $currency,
+                'payment_url' => '',
+                'status' => self::STATUS_CREATING,
+                'renew_count' => $renewCount,
+            );
+            $this->store->save($intent);
+
+            try {
+                $response = $this->client($config)->invoices()->create($payload);
+            } catch (ApiException $e) {
+                if (self::isDefinitiveRejection($e)) {
+                    $this->markCreateFailed($intent);
+                }
+                throw $e;
+            }
+            $row = $this->bindCreatedInvoice($intent, $response);
+
+            return $this->button($row['payment_url'], $buttonText);
+        });
     }
 
     /**
@@ -296,18 +316,28 @@ final class GatewayLink
     private function bindCreatedInvoice(array $intent, array $response)
     {
         $paymosInvoiceId = $this->responseField($response, array('invoice_id'));
-        $paymentUrl = $this->responseField($response, array('payment_url'));
-        if ($paymosInvoiceId === '' || $paymentUrl === '') {
-            throw new \RuntimeException('Paymos invoice create response is missing invoice id or payment URL.');
+        $paymentUrl = trim($this->responseField($response, array('payment_url')));
+        if ($paymosInvoiceId === '' || !self::isValidPaymentUrl($paymentUrl)) {
+            throw new \RuntimeException('Paymos invoice create response is missing invoice id or valid HTTPS payment URL.');
         }
         $status = $this->responseField($response, array('status'));
+
+        $existing = $this->store->findByExternalOrderId((string) $intent['external_order_id']);
+        $existingStatus = is_array($existing) && isset($existing['status']) ? (string) $existing['status'] : '';
 
         $row = $intent;
         $row['paymos_invoice_id'] = $paymosInvoiceId;
         $row['payment_url'] = $paymentUrl;
-        // A recovered idempotent response can already be terminal without
-        // its payment having been booked in WHMCS. Leave native apply open.
-        $row['status'] = StatusMapper::isFinalStatus($status) ? 'created' : ($status ?: 'created');
+        if (StatusMapper::isFinalStatus($existingStatus)) {
+            $row['status'] = $existingStatus;
+            if (isset($existing['paid_late_noted'])) {
+                $row['paid_late_noted'] = $existing['paid_late_noted'];
+            }
+        } else {
+            // A recovered idempotent response can already be terminal without
+            // its payment having been booked in WHMCS. Leave native apply open.
+            $row['status'] = StatusMapper::isFinalStatus($status) ? 'created' : ($status ?: 'created');
+        }
         $this->store->save($row);
 
         return $row;
@@ -572,12 +602,79 @@ final class GatewayLink
 
     private function button($url, $text)
     {
-        $url = htmlspecialchars((string) $url, ENT_QUOTES, 'UTF-8');
-        $text = htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+        $rawUrl = trim((string) $url);
+        if (!self::isValidPaymentUrl($rawUrl)) {
+            throw new \RuntimeException('Paymos payment URL must be a valid HTTPS URL.');
+        }
 
-        return '<form method="get" action="' . $url . '">'
-            . '<button type="submit" class="btn btn-success">' . $text . '</button>'
+        $hiddenInputs = '';
+        $actionUrl = $rawUrl;
+        $queryPos = strpos($rawUrl, '?');
+        if ($queryPos !== false) {
+            $actionUrl = substr($rawUrl, 0, $queryPos);
+            $queryAndFragment = substr($rawUrl, $queryPos + 1);
+            $hashPos = strpos($queryAndFragment, '#');
+            $queryString = $hashPos !== false ? substr($queryAndFragment, 0, $hashPos) : $queryAndFragment;
+            $fragment = $hashPos !== false ? substr($queryAndFragment, $hashPos) : '';
+            if ($fragment !== '') {
+                $actionUrl .= $fragment;
+            }
+            if ($queryString !== '') {
+                foreach (explode('&', $queryString) as $pair) {
+                    if ($pair === '') {
+                        continue;
+                    }
+                    $eqPos = strpos($pair, '=');
+                    if ($eqPos === false) {
+                        $paramName = rawurldecode(str_replace('+', ' ', $pair));
+                        $paramValue = '';
+                    } else {
+                        $paramName = rawurldecode(str_replace('+', ' ', substr($pair, 0, $eqPos)));
+                        $paramValue = rawurldecode(str_replace('+', ' ', substr($pair, $eqPos + 1)));
+                    }
+                    $hiddenInputs .= '<input type="hidden" name="'
+                        . htmlspecialchars($paramName, ENT_QUOTES, 'UTF-8')
+                        . '" value="'
+                        . htmlspecialchars($paramValue, ENT_QUOTES, 'UTF-8')
+                        . '">';
+                }
+            }
+        }
+
+        $escapedAction = htmlspecialchars($actionUrl, ENT_QUOTES, 'UTF-8');
+        $escapedText = htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+
+        return '<form method="get" action="' . $escapedAction . '">'
+            . $hiddenInputs
+            . '<button type="submit" class="btn btn-success">' . $escapedText . '</button>'
             . '</form>';
+    }
+
+    /**
+     * @param mixed $url
+     */
+    private static function isValidPaymentUrl($url): bool
+    {
+        if (!is_string($url)) {
+            return false;
+        }
+        $trimmed = trim($url);
+        if ($trimmed === '' || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1) {
+            return false;
+        }
+        $parts = parse_url($trimmed);
+        if (!is_array($parts)) {
+            return false;
+        }
+        $scheme = isset($parts['scheme']) ? strtolower((string) $parts['scheme']) : '';
+        $host = isset($parts['host']) ? (string) $parts['host'] : '';
+        if ($scheme !== 'https' || $host === '') {
+            return false;
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return false;
+        }
+        return filter_var($trimmed, FILTER_VALIDATE_URL) !== false;
     }
 
     /**
@@ -786,6 +883,11 @@ final class GatewayLink
 
         try {
             $nativeCurrency = strtoupper(trim((string) $this->whmcs->invoiceCurrency($invoiceId)));
+        } catch (InfrastructureException $e) {
+            if (function_exists('localAPI')) {
+                throw $e;
+            }
+            return;
         } catch (\RuntimeException $e) {
             return;
         }
@@ -836,6 +938,11 @@ final class GatewayLink
         try {
             $invoice = $this->whmcs->getInvoice($invoiceId);
             return is_array($invoice) ? $invoice : array();
+        } catch (InfrastructureException $e) {
+            if (function_exists('localAPI')) {
+                throw $e;
+            }
+            return array();
         } catch (\RuntimeException $e) {
             return array();
         }

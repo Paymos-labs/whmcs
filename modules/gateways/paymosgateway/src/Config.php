@@ -82,6 +82,23 @@ final class Config
         return $config;
     }
 
+    /**
+     * Build a Config for webhook verification and multi-environment callbacks
+     * without requiring the admin's currently selected mode to be configured.
+     *
+     * @param array<string, mixed> $params
+     */
+    public static function fromParamsForAnyEnvironment(array $params)
+    {
+        $config = new self($params);
+        $secrets = $config->webhookSecrets();
+        if (count($secrets) === 0) {
+            throw new \InvalidArgumentException('At least one Paymos webhook secret is required.');
+        }
+
+        return $config;
+    }
+
     public function clientConfig()
     {
         return $this->clientConfigForEnvironment($this->environment());
@@ -304,14 +321,26 @@ final class Config
                     self::$generated = array('environments' => $stored);
                     return self::$generated;
                 }
-            } catch (\Throwable $exception) {
                 self::$generated = array();
                 return self::$generated;
+            } catch (\Throwable $exception) {
+                if (function_exists('logTransaction')) {
+                    try {
+                        logTransaction(
+                            'paymosgateway',
+                            array('error' => 'Failed to load stored Paymos credentials: ' . get_class($exception)),
+                            'Credential load error'
+                        );
+                    } catch (\Throwable $logError) {
+                        // Never allow logging failures to break credential fallback.
+                    }
+                }
+                // Do not permanently cache empty credentials on transient load/decryption errors.
+                return array();
             }
         }
 
-        self::$generated = array();
-        return self::$generated;
+        return array();
     }
 
     private static function generatedKeyForSuffix($suffix)

@@ -15,6 +15,11 @@ namespace WHMCS\Database {
             {
                 return new \FakeWhmcsCapsuleQuery((string) $name);
             }
+
+            public static function connection()
+            {
+                return new \FakeWhmcsCapsuleConnection();
+            }
         }
     }
 }
@@ -32,18 +37,103 @@ namespace {
         /** @var array<string, array<string, array<string, mixed>>> */
         public static $tables = array();
         public static $insertError = null;
+        public static $useWritePdoCalls = 0;
+        public static $databaseName = 'whmcs_unit_db';
+        public static $locks = array();
+        public static $lastLockName = null;
+        public static $lockOwned = true;
+        public static $releaseError = null;
 
         public static function reset()
         {
             self::$tables = array();
             self::$insertError = null;
+            self::$useWritePdoCalls = 0;
+            self::$databaseName = 'whmcs_unit_db';
+            self::$locks = array();
+            self::$lastLockName = null;
+            self::$lockOwned = true;
+            self::$releaseError = null;
+        }
+    }
+
+    final class FakeWhmcsCapsuleConnection
+    {
+        public function getPdo()
+        {
+            return new FakeWhmcsCapsulePdo();
+        }
+    }
+
+    final class FakeWhmcsCapsulePdo
+    {
+        public function query($sql)
+        {
+            $stmt = $this->prepare($sql);
+            $stmt->execute(array());
+            return $stmt;
+        }
+
+        public function prepare($sql)
+        {
+            return new FakeWhmcsCapsuleStatement(preg_replace('/\s+/', ' ', trim((string) $sql)));
+        }
+    }
+
+    final class FakeWhmcsCapsuleStatement
+    {
+        /** @var string */
+        private $sql;
+        /** @var mixed */
+        private $result = false;
+
+        public function __construct($sql)
+        {
+            $this->sql = (string) $sql;
+        }
+
+        public function execute(array $values = array())
+        {
+            if (stripos($this->sql, 'SELECT DATABASE()') === 0) {
+                $this->result = FakeWhmcsCapsuleState::$databaseName;
+                return true;
+            }
+            if (stripos($this->sql, 'SELECT GET_LOCK') === 0) {
+                $name = (string) ($values[0] ?? '');
+                FakeWhmcsCapsuleState::$lastLockName = $name;
+                if (!empty(FakeWhmcsCapsuleState::$locks[$name])) {
+                    $this->result = 0;
+                    return true;
+                }
+                FakeWhmcsCapsuleState::$locks[$name] = true;
+                $this->result = 1;
+                return true;
+            }
+            if (stripos($this->sql, 'SELECT IS_USED_LOCK') === 0) {
+                $name = (string) ($values[0] ?? '');
+                $this->result = (FakeWhmcsCapsuleState::$lockOwned && !empty(FakeWhmcsCapsuleState::$locks[$name])) ? 1 : 0;
+                return true;
+            }
+            if (stripos($this->sql, 'SELECT RELEASE_LOCK') === 0) {
+                if (FakeWhmcsCapsuleState::$releaseError !== null) {
+                    throw FakeWhmcsCapsuleState::$releaseError;
+                }
+                $name = (string) ($values[0] ?? '');
+                unset(FakeWhmcsCapsuleState::$locks[$name]);
+                $this->result = 1;
+                return true;
+            }
+            return true;
+        }
+
+        public function fetchColumn()
+        {
+            return $this->result;
         }
     }
 
     /**
-     * The slice of the Capsule query builder EventStore uses: chained where()
-     * calls (two-arg equality and three-arg comparison), first(), insert(),
-     * update() returning affected rows, delete() returning affected rows.
+     * The slice of the Capsule query builder EventStore/InvoiceStore use.
      */
     final class FakeWhmcsCapsuleQuery
     {
@@ -53,9 +143,21 @@ namespace {
         /** @var array<int, array{0: string, 1: string, 2: mixed}> */
         private $wheres = array();
 
+        /** @var int|null */
+        private $limitCount = null;
+
+        /** @var array{0: string, 1: string}|null */
+        private $orderBySpec = null;
+
         public function __construct($table)
         {
             $this->table = (string) $table;
+        }
+
+        public function useWritePdo()
+        {
+            FakeWhmcsCapsuleState::$useWritePdoCalls++;
+            return $this;
         }
 
         public function where($column, $operator, $value = null)
@@ -66,6 +168,30 @@ namespace {
                 $this->wheres[] = array((string) $column, (string) $operator, $value);
             }
 
+            return $this;
+        }
+
+        public function whereNotIn($column, array $values)
+        {
+            $this->wheres[] = array((string) $column, 'NOT IN', $values);
+            return $this;
+        }
+
+        public function whereNotNull($column)
+        {
+            $this->wheres[] = array((string) $column, 'NOT NULL', null);
+            return $this;
+        }
+
+        public function orderBy($column, $direction = 'asc')
+        {
+            $this->orderBySpec = array((string) $column, strtolower((string) $direction));
+            return $this;
+        }
+
+        public function limit($count)
+        {
+            $this->limitCount = (int) $count;
             return $this;
         }
 
@@ -83,8 +209,28 @@ namespace {
                             return false;
                         }
                         break;
+                    case '<>':
+                        if ((string) $actual === (string) $value) {
+                            return false;
+                        }
+                        break;
                     case '<':
                         if (!(is_numeric($actual) && (int) $actual < (int) $value)) {
+                            return false;
+                        }
+                        break;
+                    case '>=':
+                        if ((string) $actual < (string) $value) {
+                            return false;
+                        }
+                        break;
+                    case 'NOT IN':
+                        if (in_array((string) $actual, $value, true)) {
+                            return false;
+                        }
+                        break;
+                    case 'NOT NULL':
+                        if ($actual === null) {
                             return false;
                         }
                         break;
@@ -96,15 +242,52 @@ namespace {
             return true;
         }
 
-        public function first()
+        public function get()
         {
+            $rows = array();
             foreach (FakeWhmcsCapsuleState::$tables[$this->table] ?? array() as $row) {
                 if ($this->matches($row)) {
-                    return (object) $row;
+                    $rows[] = (object) $row;
                 }
             }
+            if ($this->orderBySpec !== null) {
+                list($col, $dir) = $this->orderBySpec;
+                usort($rows, static function ($a, $b) use ($col, $dir) {
+                    $av = isset($a->{$col}) ? $a->{$col} : 0;
+                    $bv = isset($b->{$col}) ? $b->{$col} : 0;
+                    $cmp = is_numeric($av) && is_numeric($bv) ? ($av <=> $bv) : strcmp((string) $av, (string) $bv);
+                    return $dir === 'desc' ? -$cmp : $cmp;
+                });
+            }
+            if ($this->limitCount !== null) {
+                $rows = array_slice($rows, 0, $this->limitCount);
+            }
 
-            return null;
+            return $rows;
+        }
+
+        public function first()
+        {
+            $rows = $this->get();
+            return count($rows) > 0 ? $rows[0] : null;
+        }
+
+        public function value($column)
+        {
+            $row = $this->first();
+            return ($row !== null && isset($row->{$column})) ? $row->{$column} : null;
+        }
+
+        public function updateOrInsert(array $where, array $values)
+        {
+            $q = new self($this->table);
+            foreach ($where as $k => $v) {
+                $q->where($k, $v);
+            }
+            if ($q->update($values) === 0) {
+                $this->insert(array_merge($where, $values));
+            }
+            return true;
         }
 
         public function insert(array $data)
@@ -308,5 +491,74 @@ namespace {
         assertTrueValue($successor->remember('evt_zero_rows', 604800), 'the successor takes the expired id over.');
         assertFalseValue($store->commit(), 'a commit that matched zero rows must report lost ownership.');
         assertTrueValue(isset(FakeWhmcsCapsuleState::$tables[$events]['evt_zero_rows']), 'the failed commit must leave the successor row in place.');
+    }
+
+    function test_whmcs_event_store_uses_write_pdo_and_handles_string_1062_duplicate()
+    {
+        FakeWhmcsCapsuleState::reset();
+        $store = new PaymosWhmcs\EventStore();
+
+        assertTrueValue($store->remember('evt_write_pdo', 604800), 'first remember succeeds.');
+        assertTrueValue(FakeWhmcsCapsuleState::$useWritePdoCalls >= 1, 'remember() read must force useWritePdo().');
+        $callsAfterRemember = FakeWhmcsCapsuleState::$useWritePdoCalls;
+
+        assertFalseValue($store->isCommitted('evt_write_pdo'), 'uncommitted event is not committed.');
+        assertTrueValue(FakeWhmcsCapsuleState::$useWritePdoCalls > $callsAfterRemember, 'isCommitted() read must force useWritePdo().');
+
+        // String errorInfo[1] === '1062' must also be recognized as a duplicate race (not 500).
+        $dup = new PDOException('Duplicate entry');
+        $dup->errorInfo = array('23000', '1062', 'Duplicate entry');
+        FakeWhmcsCapsuleState::$insertError = $dup;
+        assertFalseValue((new PaymosWhmcs\EventStore())->remember('evt_str_1062', 604800), 'String 1062 error code must be treated as duplicate reservation.');
+    }
+
+    function test_whmcs_adapter_lock_key_is_db_namespaced_bounded_and_release_safe()
+    {
+        FakeWhmcsCapsuleState::reset();
+        $adapter = new PaymosWhmcs\WhmcsAdapter();
+
+        FakeWhmcsCapsuleState::$databaseName = 'whmcs_tenant_alpha';
+        $result = $adapter->withInvoiceLock(42, static function () use ($adapter) {
+            $adapter->assertInvoiceLockOwned(42);
+            return 'ok';
+        });
+        $lockAlpha = FakeWhmcsCapsuleState::$lastLockName;
+        assertSameValue('ok', $result, 'lock callback result must be returned.');
+        assertTrueValue(is_string($lockAlpha) && strlen($lockAlpha) <= 64, 'lock key must stay within MySQL 64-char limit.');
+
+        FakeWhmcsCapsuleState::$databaseName = 'whmcs_tenant_beta';
+        $adapter->withInvoiceLock(42, static function () {});
+        $lockBeta = FakeWhmcsCapsuleState::$lastLockName;
+        assertTrueValue($lockAlpha !== $lockBeta, 'different database names must produce distinct lock keys.');
+
+        // Failing RELEASE_LOCK in finally must not mask the original return value or exception.
+        FakeWhmcsCapsuleState::$releaseError = new RuntimeException('Connection gone away during RELEASE_LOCK');
+        $preserved = $adapter->withInvoiceLock(42, static function () { return 'preserved'; });
+        assertSameValue('preserved', $preserved, 'RELEASE_LOCK failure in finally must not mask action return value.');
+
+        FakeWhmcsCapsuleState::$locks = array();
+        $caughtOriginal = '';
+        try {
+            $adapter->withInvoiceLock(42, static function () {
+                throw new RuntimeException('original_action_error');
+            });
+        } catch (RuntimeException $e) {
+            $caughtOriginal = $e->getMessage();
+        }
+        assertSameValue('original_action_error', $caughtOriginal, 'RELEASE_LOCK failure in finally must not mask original exception.');
+
+        // Lost lock ownership fails assertInvoiceLockOwned with InfrastructureException.
+        FakeWhmcsCapsuleState::$releaseError = null;
+        FakeWhmcsCapsuleState::$locks = array();
+        $lostCaught = false;
+        try {
+            $adapter->withInvoiceLock(42, static function () use ($adapter) {
+                FakeWhmcsCapsuleState::$lockOwned = false;
+                $adapter->assertInvoiceLockOwned(42);
+            });
+        } catch (PaymosWhmcs\InfrastructureException $e) {
+            $lostCaught = true;
+        }
+        assertTrueValue($lostCaught, 'lost lock ownership must throw InfrastructureException.');
     }
 }
