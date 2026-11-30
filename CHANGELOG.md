@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.7] - 2026-11-30
+
+- chore: rebuild canonical CMS package
+
 ## [1.8.6] - 2026-11-30
 
 - fix(plugins): harden all 12 CMS plugins, SDKs, and WordPress live CI gate to 10/10
