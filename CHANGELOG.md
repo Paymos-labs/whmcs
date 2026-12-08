@@ -8,6 +8,11 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.8] - 2026-12-08
+
+- chore: bundle Paymos PHP SDK v1.13.3
+- chore: rebuild canonical CMS package
+
 ## [1.8.7] - 2026-11-30
 
 - chore: rebuild canonical CMS package
