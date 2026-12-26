@@ -81,16 +81,27 @@ namespace {
         }
     }
 
+    function whmcs_shipped_languages(): array
+    {
+        $files = glob(PAYMOS_WHMCS_MODULE_DIR . 'lang/*.php');
+        assertTrueValue(is_array($files) && count($files) > 0, 'Expected WHMCS language catalogs in lang/.');
+        $languages = array_map(static function ($path) {
+            return basename($path, '.php');
+        }, $files);
+        sort($languages);
+        return $languages;
+    }
+
     // A language we ship no catalogue for must read English, not a raw key.
     function test_whmcs_translation_unknown_language_reads_english()
     {
-        $params = whmcs_gateway_params(array('clientdetails' => array('language' => 'portuguese')));
+        $params = whmcs_gateway_params(array('clientdetails' => array('language' => 'qaa')));
         assertSameValue('Pay with Paymos', Translation::text('pay_button', $params), 'An unshipped language must fall back to English.');
     }
 
     function test_whmcs_connect_catalogs_cover_every_ui_label()
     {
-        foreach (array('english', 'russian', 'german', 'spanish', 'turkish', 'chinese') as $language) {
+        foreach (whmcs_shipped_languages() as $language) {
             $catalog = require PAYMOS_WHMCS_MODULE_DIR . 'lang/' . $language . '.php';
             foreach (array('button', 'starting', 'waiting', 'open', 'blocked', 'code', 'failed') as $key) {
                 assertTrueValue(isset($catalog['connect_' . $key]) && $catalog['connect_' . $key] !== '', $language . ' must translate ' . $key);
@@ -203,21 +214,21 @@ namespace {
                 array('setting' => 'Language', 'value' => 'chinese'),
             );
             $_SESSION['Language'] = 'russian';
-            $portugueseClientParams = whmcs_gateway_params(array(
-                'clientdetails' => array('language' => 'portuguese'),
+            $unsupportedClientParams = whmcs_gateway_params(array(
+                'clientdetails' => array('language' => 'qaa'),
             ));
             assertSameValue(
                 'Pay with Paymos',
-                Translation::text('pay_button', $portugueseClientParams),
+                Translation::text('pay_button', $unsupportedClientParams),
                 'Unsupported explicit client language must read English instead of session or store default.'
             );
             assertSameValue(
                 true,
-                Translation::isEnglish($portugueseClientParams),
+                Translation::isEnglish($unsupportedClientParams),
                 'Unsupported explicit client language must report isEnglish() === true.'
             );
 
-            $_SESSION['Language'] = 'french';
+            $_SESSION['Language'] = 'qaa';
             assertSameValue(
                 'Pay with Paymos',
                 Translation::text('pay_button', $emptyClientParams),
@@ -242,7 +253,7 @@ namespace {
         }
     }
 
-    function test_whmcs_translation_admin_language_params_and_all_six_catalogs_cover_admin_and_refund_keys()
+    function test_whmcs_translation_admin_language_params_and_all_catalogs_cover_admin_and_refund_keys()
     {
         $hadAdminId = isset($_SESSION['adminid']);
         $previousAdminId = $hadAdminId ? $_SESSION['adminid'] : null;
@@ -308,21 +319,21 @@ namespace {
                 array('setting' => 'Language', 'value' => 'chinese'),
             );
             $_SESSION['adminid'] = 17;
-            \WHMCS\User\Admin::$records[17] = (object) array('language' => 'french');
-            $frenchAdminParams = Translation::adminLanguageParams();
+            \WHMCS\User\Admin::$records[17] = (object) array('language' => 'qaa');
+            $unsupportedAdminParams = Translation::adminLanguageParams();
             assertSameValue(
-                array('language' => 'french'),
-                $frenchAdminParams,
+                array('language' => 'qaa'),
+                $unsupportedAdminParams,
                 'Admin profile with unsupported language must still carry its explicit language.'
             );
             assertSameValue(
                 'Mode',
-                Translation::text('config_mode_label', $frenchAdminParams),
+                Translation::text('config_mode_label', $unsupportedAdminParams),
                 'Unsupported admin language must read English rather than Chinese store default.'
             );
             assertSameValue(
                 true,
-                Translation::isEnglish($frenchAdminParams),
+                Translation::isEnglish($unsupportedAdminParams),
                 'Unsupported admin language must report isEnglish() === true.'
             );
         } finally {
@@ -378,7 +389,7 @@ namespace {
         }
 
         $allowEnglishMatch = array('config_mode_sandbox', 'config_mode_live', 'connect_code');
-        foreach (array('english', 'russian', 'german', 'spanish', 'turkish', 'chinese') as $language) {
+        foreach (whmcs_shipped_languages() as $language) {
             $catalog = require PAYMOS_WHMCS_MODULE_DIR . 'lang/' . $language . '.php';
             $keys = array_keys($catalog);
             sort($keys);
