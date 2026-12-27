@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.8.10] - 2026-12-27
+
+- chore: bundle Paymos PHP SDK v1.14.0
+
 ## [1.8.9] - 2026-12-26
 
 - chore: bundle Paymos PHP SDK v1.13.4
