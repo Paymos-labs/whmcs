@@ -576,7 +576,7 @@ final class WhmcsFailingBindStore implements PaymosWhmcs\InvoiceStoreInterface
     }
 
     public function findByWhmcsInvoiceId($invoiceId) { return $this->inner->findByWhmcsInvoiceId($invoiceId); }
-    public function findPaidLateByWhmcsInvoiceId($invoiceId) { return $this->inner->findPaidLateByWhmcsInvoiceId($invoiceId); }
+    public function findPaidLateByWhmcsInvoiceId($invoiceId, ?string $environment = null) { return $this->inner->findPaidLateByWhmcsInvoiceId($invoiceId, $environment); }
     public function findByExternalOrderId($externalOrderId) { return $this->inner->findByExternalOrderId($externalOrderId); }
     public function updateStatus($paymosInvoiceId, $status) { $this->inner->updateStatus($paymosInvoiceId, $status); }
     public function findUnpaidRecent($limit, $sinceTimestamp) { return $this->inner->findUnpaidRecent($limit, $sinceTimestamp); }
@@ -1590,4 +1590,139 @@ function test_whmcs_gateway_link_validates_inputs_and_fails_closed_on_local_api_
     }
     assertTrueValue($infraCaught, 'GatewayLink::render() must fail closed with InfrastructureException when localAPI fails.');
     assertSameValue(0, count($transport->requests()), 'Failed localAPI must send 0 HTTP requests.');
+}
+
+function test_whmcs_gateway_link_isolates_paid_late_lookup_by_active_environment()
+{
+    // 1. Both InMemoryInvoiceStore and Capsule-backed InvoiceStore filter findPaidLateByWhmcsInvoiceId by environment.
+    foreach (array(new InMemoryInvoiceStore(), new PaymosWhmcs\InvoiceStore()) as $store) {
+        FakeWhmcsCapsuleState::reset();
+        $store->save(array(
+            'whmcs_invoice_id' => 42,
+            'paymos_invoice_id' => 'inv_sbx_late',
+            'external_order_id' => 'whmcs_42_0',
+            'environment' => 'sandbox',
+            'project_id' => 'prj_123',
+            'amount' => '100.00',
+            'currency' => 'USD',
+            'payment_url' => 'https://checkout.paymos.test/inv_sbx_late',
+            'status' => 'expired',
+            'renew_count' => 0,
+            'paid_late_noted' => 'evt_late_sbx',
+        ));
+
+        assertSameValue('inv_sbx_late', $store->findPaidLateByWhmcsInvoiceId(42)['paymos_invoice_id'], 'Unfiltered lookup still finds paid_late row.');
+        assertSameValue('inv_sbx_late', $store->findPaidLateByWhmcsInvoiceId(42, 'sandbox')['paymos_invoice_id'], 'Sandbox lookup finds sandbox paid_late row.');
+        assertSameValue(null, $store->findPaidLateByWhmcsInvoiceId(42, 'live'), 'Live lookup must ignore sandbox paid_late row.');
+        assertSameValue(null, $store->findPaidLateByWhmcsInvoiceId(42, 'invalid'), 'Invalid environment filter must fail closed with null.');
+    }
+
+    // 2. Latest existing row is a sandbox paid_late row: switching to live MUST allow creating a live invoice.
+    $storeLatest = new InMemoryInvoiceStore();
+    $storeLatest->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_sbx_late',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_sbx_late',
+        'status' => 'expired',
+        'renew_count' => 0,
+        'paid_late_noted' => 'evt_late_sbx',
+    ));
+    $liveTransport = new MockTransport(array(
+        new HttpResponse(201, json_encode(array(
+            'invoice_id' => 'inv_live_fresh',
+            'status' => 'awaiting_client',
+            'payment_url' => 'https://checkout.paymos.test/live_fresh',
+        )), array()),
+    ));
+    $liveClient = new Client(new ClientConfig('pk_live_123', 'sk_live_123', 'https://api.paymos.test'), $liveTransport);
+    $html = (new GatewayLink($storeLatest, static function () use ($liveClient) {
+        return $liveClient;
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params(array('mode' => 'live')));
+
+    assertContainsValue('https://checkout.paymos.test/live_fresh', $html, 'Sandbox paid_late must not block issuing a live invoice.');
+    assertSameValue('live', $storeLatest->findByWhmcsInvoiceId(42)['environment'], 'New invoice must be stored under live environment.');
+    assertSameValue('whmcs_42_1', $storeLatest->findByWhmcsInvoiceId(42)['external_order_id'], 'Live invoice must bump external_order_id.');
+
+    // 3. Older sandbox paid_late + open live row: live render reuses open live row without being blocked.
+    $storeMixed = new InMemoryInvoiceStore();
+    $storeMixed->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_sbx_old',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/sbx_old',
+        'status' => 'expired',
+        'renew_count' => 0,
+        'paid_late_noted' => 'evt_sbx_old',
+    ));
+    $storeMixed->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_live_open',
+        'external_order_id' => 'whmcs_42_1',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/live_open',
+        'status' => 'awaiting_client',
+        'renew_count' => 1,
+    ));
+    $reuseTransport = new MockTransport(array(
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_live_open',
+            'project_id' => 'prj_live_123',
+            'status' => 'awaiting_client',
+            'is_test' => false,
+            'is_final' => false,
+            'payment_url' => 'https://checkout.paymos.test/live_open',
+            'expires_at' => time() + 600,
+            'order' => array('external_id' => 'whmcs_42_1', 'amount' => '100', 'currency' => 'USD'),
+        )), array()),
+    ));
+    $reuseClient = new Client(new ClientConfig('pk_live_123', 'sk_live_123', 'https://api.paymos.test'), $reuseTransport);
+    $reuseHtml = (new GatewayLink($storeMixed, static function () use ($reuseClient) {
+        return $reuseClient;
+    }, new FakeWhmcsAdapter()))->render(whmcs_gateway_params(array('mode' => 'live')));
+    assertContainsValue('https://checkout.paymos.test/live_open', $reuseHtml, 'Older sandbox paid_late must not block active live invoice.');
+
+    // 4. Older LIVE paid_late row MUST still block live renders.
+    $storeLiveLate = new InMemoryInvoiceStore();
+    $storeLiveLate->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_live_late',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/live_late',
+        'status' => 'expired',
+        'renew_count' => 0,
+        'paid_late_noted' => 'evt_live_late',
+    ));
+    $storeLiveLate->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_live_next',
+        'external_order_id' => 'whmcs_42_1',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/live_next',
+        'status' => 'awaiting_client',
+        'renew_count' => 1,
+    ));
+    $blockedLive = whmcs_render_expecting_block(
+        new GatewayLink($storeLiveLate, null, new FakeWhmcsAdapter()),
+        whmcs_gateway_params(array('mode' => 'live'))
+    );
+    assertSameValue('inv_live_late', $blockedLive->result()->invoiceId(), 'Same-environment live paid_late must still block live render.');
 }

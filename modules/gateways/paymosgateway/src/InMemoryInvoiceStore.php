@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PaymosWhmcs;
 
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 
 final class InMemoryInvoiceStore implements InvoiceStoreInterface
@@ -25,13 +26,26 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
         return isset($this->rowsByExternalOrderId[$externalOrderId]) ? $this->rowsByExternalOrderId[$externalOrderId] : null;
     }
 
-    public function findPaidLateByWhmcsInvoiceId($invoiceId)
+    public function findPaidLateByWhmcsInvoiceId($invoiceId, ?string $environment = null)
     {
+        $normalizedEnvironment = null;
+        if ($environment !== null) {
+            $normalizedEnvironment = EnvironmentGuard::normalize($environment);
+            if ($normalizedEnvironment === '') {
+                return null;
+            }
+        }
+
         $found = null;
         foreach ($this->rowsByExternalOrderId as $row) {
-            if ((int) $row['whmcs_invoice_id'] === (int) $invoiceId && !empty($row['paid_late_noted'])) {
-                $found = $row;
+            if ((int) $row['whmcs_invoice_id'] !== (int) $invoiceId || empty($row['paid_late_noted'])) {
+                continue;
             }
+            if ($normalizedEnvironment !== null
+                && EnvironmentGuard::normalize(isset($row['environment']) ? (string) $row['environment'] : '') !== $normalizedEnvironment) {
+                continue;
+            }
+            $found = $row;
         }
 
         return $found;

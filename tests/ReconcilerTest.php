@@ -392,3 +392,54 @@ function test_whmcs_reconciler_excludes_creating_rows_from_window_and_synthesize
     assertSameValue('expired', $row['status'], 'paid_late reconciliation must also close the row with its terminal unpaid status.');
     assertContainsValue('Paymos: the customer finished paying for this order after the invoice closed.', $adapter->logs[0]['status'], 'paid_late reconciliation must write the manual-review log note.');
 }
+
+function test_whmcs_reconciler_blocks_cross_environment_rows_in_live_and_sandbox_modes()
+{
+    // 1. Sandbox row must NEVER settle when WHMCS gateway mode is switched to live.
+    $sandboxStore = whmcs_store_with_invoice();
+    $sandboxAdapter = new FakeWhmcsAdapter();
+    $apiCalled = false;
+    $countLive = (new Reconciler($sandboxStore, $sandboxAdapter, static function () use (&$apiCalled) {
+        $apiCalled = true;
+        return new Client(new ClientConfig('pk_test_123', 'sk_test_123', 'https://api.paymos.test'), new MockTransport(array(
+            new HttpResponse(200, json_encode(array(
+                'invoice_id' => 'inv_123',
+                'project_id' => 'prj_123',
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => array('external_id' => 'whmcs_42_0', 'amount' => '100', 'currency' => 'USD'),
+            )), array()),
+        )));
+    }))->run(whmcs_gateway_params(array('mode' => 'live')), 1709000000);
+
+    assertSameValue(0, $countLive, 'Reconciler in live mode must apply 0 sandbox rows.');
+    assertFalseValue($apiCalled, 'Reconciler in live mode must skip mismatched sandbox rows before API lookup.');
+    assertSameValue(0, count($sandboxAdapter->payments), 'Reconciler in live mode must never call addInvoicePayment for sandbox rows.');
+    assertSameValue('created', $sandboxStore->findByWhmcsInvoiceId(42)['status'], 'Sandbox row must remain non-paid.');
+    assertSameValue(1, count($sandboxAdapter->logs), 'Reconciler must log environment_mismatch review note.');
+    assertContainsValue('environment_mismatch', $sandboxAdapter->logs[0]['status'], 'Log status must record environment_mismatch.');
+
+    // 2. Live row must NEVER auto-settle when WHMCS gateway mode is temporarily switched to sandbox.
+    $liveStore = new InMemoryInvoiceStore();
+    $liveStore->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_live_42',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_live_42',
+        'status' => 'created',
+        'renew_count' => 0,
+    ));
+    $liveAdapter = new FakeWhmcsAdapter();
+    $countSandbox = (new Reconciler($liveStore, $liveAdapter, static function () {
+        throw new RuntimeException('Mismatched live row must be skipped in sandbox mode.');
+    }))->run(whmcs_gateway_params(array('mode' => 'sandbox')), 1709000000);
+
+    assertSameValue(0, $countSandbox, 'Reconciler in sandbox mode must apply 0 live rows.');
+    assertSameValue(0, count($liveAdapter->payments), 'Reconciler in sandbox mode must never auto-pay live rows.');
+    assertSameValue('created', $liveStore->findByWhmcsInvoiceId(42)['status'], 'Live row must stay open in sandbox mode.');
+    assertContainsValue('environment_mismatch', $liveAdapter->logs[0]['status'], 'Live-in-sandbox reconcile must log environment_mismatch.');
+}

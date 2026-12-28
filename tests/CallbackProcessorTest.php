@@ -801,12 +801,14 @@ function test_whmcs_cross_mode_webhook_and_reconciler_resolve_row_and_event_envi
     $params = array('paymentmethod' => 'paymosgateway', 'mode' => 'live');
 
     $result = (new CallbackProcessor($adapter, $store, new InMemoryEventStore(), static function ($env) use ($client) {
-        assertSameValue('sandbox', $env, 'CallbackProcessor must resolve client for the event environment, not admin mode.');
         return $client;
     }))->handle($body, whmcs_signed_header('whsec_sandbox_only', $body, time()), $params);
 
-    assertSameValue(200, $result->statusCode(), 'Sandbox webhook must succeed even when admin mode is live without live credentials.');
-    assertSameValue(1, count($adapter->payments), 'Cross-mode webhook must book payment.');
+    assertSameValue(200, $result->statusCode(), 'Sandbox webhook during live mode must acknowledge non-5xx without retry storm.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Sandbox webhook during live mode must report environment_mismatch.');
+    assertSameValue(0, count($adapter->payments), 'Sandbox webhook during live mode must never book payment.');
+    assertSameValue('created', $store->findByWhmcsInvoiceId(42)['status'], 'Blocked cross-mode webhook must not advance snapshot to paid.');
+    assertContainsValue('environment_mismatch', $adapter->logs[0]['status'], 'Blocked cross-mode webhook must log manual review.');
 
     // Verify Config::fromParamsForAnyEnvironment() + direct client() resolution on both CallbackProcessor & Reconciler.
     $cbClientMethod = new ReflectionMethod(CallbackProcessor::class, 'client');
@@ -944,5 +946,109 @@ function test_whmcs_callback_trims_or_defaults_empty_paymentmethod_gateway_name(
             whmcs_gateway_params(array('paymentmethod' => $raw))
         );
         assertSameValue($expected, $adapter->logs[0]['gateway'], 'paymentmethod "' . $raw . '" must normalize to "' . $expected . '".');
+    }
+}
+
+function test_whmcs_callback_blocks_sandbox_settlement_when_active_mode_is_live()
+{
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $events = new InMemoryEventStore();
+    $processor = new CallbackProcessor($adapter, $store, $events, static function () {
+        throw new RuntimeException('Cross-env mismatch must block before reverse verification.');
+    });
+
+    $liveParams = whmcs_gateway_params(array('mode' => 'live'));
+    $body = json_encode(whmcs_invoice_event('evt_sbx_in_live', 'invoice.paid', 'paid'));
+    $sig = whmcs_signed_header('whsec_sandbox', $body, time());
+
+    $first = $processor->handle($body, $sig, $liveParams);
+    assertSameValue(200, $first->statusCode(), 'Sandbox paid in live mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $first->body(), 'Response body must flag environment_mismatch.');
+    assertSameValue(0, count($adapter->payments), 'Sandbox paid in live mode must NEVER call addInvoicePayment.');
+    assertSameValue('Unpaid', $adapter->invoices[42]['status'], 'WHMCS invoice must stay Unpaid.');
+    assertSameValue('created', $store->findByWhmcsInvoiceId(42)['status'], 'Snapshot must not be marked paid.');
+    assertSameValue(1, count($adapter->logs), 'Mismatch must be logged once.');
+    assertContainsValue('Manual review (environment_mismatch)', $adapter->logs[0]['status'], 'Log must mark manual review.');
+    assertContainsValue('sandbox', $adapter->logs[0]['status'], 'Log note must identify attempt environment.');
+    assertContainsValue('live', $adapter->logs[0]['status'], 'Log note must identify active environment.');
+
+    // Redelivery of the same event is deduplicated (no retry storm or duplicate logs).
+    $second = $processor->handle($body, $sig, $liveParams);
+    assertSameValue(200, $second->statusCode(), 'Committed mismatch event deduplicates on retry.');
+    assertTrueValue($second->isDuplicate(), 'Retry must be reported as duplicate.');
+    assertSameValue(0, count($adapter->payments), 'Retry must never book payment.');
+
+    // Non-settlement sandbox event while mode=live is ignored without mutating snapshot.
+    $confirmingBody = json_encode(whmcs_invoice_event('evt_sbx_conf_in_live', 'invoice.confirming', 'confirming'));
+    $confRes = $processor->handle($confirmingBody, whmcs_signed_header('whsec_sandbox', $confirmingBody, time()), $liveParams);
+    assertSameValue(200, $confRes->statusCode(), 'Non-settlement mismatch must return 200.');
+    assertSameValue('created', $store->findByWhmcsInvoiceId(42)['status'], 'Non-settlement mismatch must not mutate snapshot status.');
+
+    // Direct applyTrustedInvoice() call also enforces active mode fail-closed.
+    $invoice = whmcs_invoice_event('evt_direct', 'invoice.paid', 'paid')['data'];
+    $applied = $processor->applyTrustedInvoice($invoice, $store->findByExternalOrderId('whmcs_42_0'), $liveParams, time());
+    assertFalseValue($applied, 'applyTrustedInvoice() must block sandbox invoice when active mode is live.');
+    assertSameValue(0, count($adapter->payments), 'applyTrustedInvoice() must never call addInvoicePayment on mismatch.');
+}
+
+function test_whmcs_callback_holds_live_settlement_when_active_mode_is_sandbox()
+{
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'whmcs_invoice_id' => 42,
+        'paymos_invoice_id' => 'inv_live_99',
+        'external_order_id' => 'whmcs_42_0',
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://checkout.paymos.test/inv_live_99',
+        'status' => 'created',
+        'renew_count' => 0,
+    ));
+    $adapter = new FakeWhmcsAdapter();
+    $events = new InMemoryEventStore();
+    $processor = new CallbackProcessor($adapter, $store, $events);
+
+    $body = json_encode(whmcs_invoice_event('evt_live_in_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_99',
+            'project_id' => 'prj_live_123',
+            'is_test' => false,
+        ),
+    )));
+    $result = $processor->handle(
+        $body,
+        whmcs_signed_header('whsec_live', $body, time()),
+        whmcs_gateway_params(array('mode' => 'sandbox'))
+    );
+
+    assertSameValue(200, $result->statusCode(), 'Live paid in sandbox mode must return non-5xx 200.');
+    assertContainsValue('environment_mismatch', $result->body(), 'Live-in-sandbox response must report environment_mismatch.');
+    assertSameValue(0, count($adapter->payments), 'Live payment while mode=sandbox must not auto-settle.');
+    assertSameValue('Unpaid', $adapter->invoices[42]['status'], 'WHMCS invoice must remain Unpaid (not failed/cancelled).');
+    assertSameValue('created', $store->findByWhmcsInvoiceId(42)['status'], 'Snapshot must remain open for review/recovery.');
+    assertContainsValue('Manual review (environment_mismatch)', $adapter->logs[0]['status'], 'Live-in-sandbox must record manual review note.');
+    assertContainsValue('inv_live_99', $adapter->logs[0]['status'], 'Review note must name the live Paymos invoice.');
+}
+
+function test_whmcs_callback_rejects_non_boolean_is_test_values()
+{
+    foreach (array('null' => null, 'string_true' => 'true', 'int_one' => 1, 'int_zero' => 0) as $label => $badIsTest) {
+        $store = whmcs_store_with_invoice();
+        $adapter = new FakeWhmcsAdapter();
+        $event = whmcs_invoice_event('evt_bad_bool_' . $label, 'invoice.paid', 'paid');
+        $event['data']['is_test'] = $badIsTest;
+        $body = json_encode($event);
+
+        $res = (new CallbackProcessor($adapter, $store, new InMemoryEventStore()))->handle(
+            $body,
+            whmcs_signed_header('whsec_sandbox', $body, time()),
+            whmcs_gateway_params()
+        );
+
+        assertSameValue(400, $res->statusCode(), $label . ': non-boolean is_test must be rejected with 400.');
+        assertSameValue(0, count($adapter->payments), $label . ': non-boolean is_test must never book payment.');
     }
 }

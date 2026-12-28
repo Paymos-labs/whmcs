@@ -6,6 +6,7 @@ namespace PaymosWhmcs;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 
 final class Reconciler
@@ -33,6 +34,8 @@ final class Reconciler
     {
         $now = $now === null ? time() : (int) $now;
         $count = 0;
+        $activeMode = $this->activeMode($gatewayParams);
+        $gatewayName = $this->gatewayName($gatewayParams);
 
         foreach ($this->store->findUnpaidRecent(50, $now - 86400) as $row) {
             if (GatewayLink::isPendingIntent($row)) {
@@ -40,10 +43,32 @@ final class Reconciler
                 // render of the WHMCS invoice replays and binds it.
                 continue;
             }
+            $rowEnvironment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+            if (!EnvironmentGuard::isSettlementAllowed($rowEnvironment, $activeMode)) {
+                $invoiceId = isset($row['paymos_invoice_id']) && is_scalar($row['paymos_invoice_id'])
+                    ? (string) $row['paymos_invoice_id']
+                    : '';
+                $this->whmcs->logTransaction(
+                    $gatewayName,
+                    array(
+                        'reason' => 'environment_mismatch',
+                        'paymos_invoice_id' => $invoiceId,
+                        'attempt_environment' => EnvironmentGuard::normalize($rowEnvironment),
+                        'active_environment' => EnvironmentGuard::normalize($activeMode),
+                        'row' => $row,
+                    ),
+                    'Reconcile: Manual review (environment_mismatch): ' . EnvironmentGuard::mismatchNote(
+                        $invoiceId,
+                        $rowEnvironment,
+                        $activeMode
+                    )
+                );
+                continue;
+            }
             try {
-                $invoice = $this->client((string) $row['environment'], $gatewayParams)->invoices()->get((string) $row['paymos_invoice_id']);
-                if (!$this->snapshotMatches($row, $invoice)) {
-                    $this->whmcs->logTransaction('paymosgateway', array('invoice' => $invoice), 'Snapshot mismatch');
+                $invoice = $this->client($rowEnvironment, $gatewayParams)->invoices()->get((string) $row['paymos_invoice_id']);
+                if (!$this->snapshotMatches($row, $invoice, $activeMode)) {
+                    $this->whmcs->logTransaction($gatewayName, array('invoice' => $invoice), 'Snapshot mismatch');
                     continue;
                 }
                 $hasPaidLate = !empty($invoice['paid_late_at']) && empty($row['paid_late_noted']);
@@ -59,7 +84,7 @@ final class Reconciler
             } catch (\Throwable $e) {
                 // \Throwable, not \Exception: a TypeError on one malformed row must
                 // not end the AfterCronJob hook for every row (and hook) after it.
-                $this->whmcs->logTransaction('paymosgateway', array('error' => $e->getMessage(), 'row' => $row), 'Reconcile error');
+                $this->whmcs->logTransaction($gatewayName, array('error' => $e->getMessage(), 'row' => $row), 'Reconcile error');
             }
         }
 
@@ -70,14 +95,14 @@ final class Reconciler
      * @param array<string, mixed> $row
      * @param array<string, mixed> $invoice
      */
-    private function snapshotMatches(array $row, array $invoice)
+    private function snapshotMatches(array $row, array $invoice, ?string $activeMode = null)
     {
-        $environment = isset($row['environment']) ? (string) $row['environment'] : '';
-        if (!in_array($environment, array('sandbox', 'live'), true)) {
+        $environment = isset($row['environment']) && is_scalar($row['environment']) ? (string) $row['environment'] : '';
+        $isTest = array_key_exists('is_test', $invoice) ? $invoice['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
             return false;
         }
-        if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test'])
-            || $invoice['is_test'] !== ($environment === 'sandbox')) {
+        if ($activeMode !== null && !EnvironmentGuard::isSettlementAllowed($environment, $activeMode)) {
             return false;
         }
 
@@ -86,6 +111,36 @@ final class Reconciler
             && $this->matches(isset($row['external_order_id']) ? (string) $row['external_order_id'] : '', $this->field($invoice, array('order', 'external_id')))
             && $this->amountMatches(isset($row['amount']) ? (string) $row['amount'] : '', $this->field($invoice, array('order', 'amount')))
             && $this->matches(strtoupper(isset($row['currency']) ? (string) $row['currency'] : ''), strtoupper($this->field($invoice, array('order', 'currency'))));
+    }
+
+    /**
+     * @param array<string, mixed> $gatewayParams
+     */
+    private function activeMode(array $gatewayParams): string
+    {
+        $mode = isset($gatewayParams['mode']) && is_scalar($gatewayParams['mode'])
+            ? trim((string) $gatewayParams['mode'])
+            : '';
+        if ($mode === '') {
+            return EnvironmentGuard::SANDBOX;
+        }
+
+        return EnvironmentGuard::normalize($mode);
+    }
+
+    /**
+     * @param array<string, mixed> $gatewayParams
+     */
+    private function gatewayName(array $gatewayParams): string
+    {
+        if (isset($gatewayParams['paymentmethod']) && is_scalar($gatewayParams['paymentmethod'])) {
+            $name = trim((string) $gatewayParams['paymentmethod']);
+            if ($name !== '') {
+                return $name;
+            }
+        }
+
+        return 'paymosgateway';
     }
 
     private function matches($expected, $actual)

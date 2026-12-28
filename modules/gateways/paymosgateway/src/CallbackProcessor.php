@@ -10,6 +10,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\CommitAwareEventStoreInterface;
@@ -136,8 +137,16 @@ final class CallbackProcessor
             }
 
             $this->assertPayloadEnvironment($event, $environment);
-            $this->applyVerifiedEvent($event, $environment, $gatewayParams, true);
+            $mismatchOutcome = null;
+            $this->applyVerifiedEvent($event, $environment, $gatewayParams, true, $mismatchOutcome);
             $this->commitEvent();
+
+            if ($mismatchOutcome === 'manual_review') {
+                return new CallbackResult(200, 'Manual review: environment_mismatch');
+            }
+            if ($mismatchOutcome === 'ignored') {
+                return new CallbackResult(200, 'Ignored: environment_mismatch');
+            }
 
             return new CallbackResult(200, 'OK');
         } catch (DuplicateEventException $e) {
@@ -209,8 +218,9 @@ final class CallbackProcessor
 
     /**
      * @param array<string, mixed> $gatewayParams
+     * @param string|null $mismatchOutcome
      */
-    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $gatewayParams, $reverseVerify)
+    private function applyVerifiedEvent(WebhookEvent $event, $environment, array $gatewayParams, $reverseVerify, &$mismatchOutcome = null)
     {
         $externalOrderId = $event->externalOrderId();
         if ($externalOrderId === '') {
@@ -222,24 +232,28 @@ final class CallbackProcessor
             throw new \RuntimeException('Paymos WHMCS invoice snapshot was not found.');
         }
 
-        return $this->applyEventToWhmcs($event, $environment, $row, $gatewayParams, $reverseVerify, false);
+        return $this->applyEventToWhmcs($event, $environment, $row, $gatewayParams, $reverseVerify, false, $mismatchOutcome);
     }
 
     /**
      * @param array<string, mixed> $row
      * @param array<string, mixed> $gatewayParams
-     */
-    /**
      * @param bool $fromCron True on the reconciler path. checkCbInvoiceID() and
      *                       checkCbTransID() end the process with die() on an
      *                       unknown invoice or a known transaction — right for a
      *                       gateway callback, fatal inside AfterCronJob, where it
      *                       would stop every row and every later hook. The cron
      *                       path uses GetInvoice and a tblaccounts lookup instead.
+     * @param string|null $mismatchOutcome
      */
-    private function applyEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron)
+    private function applyEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron, &$mismatchOutcome = null)
     {
         $this->assertRowMatchesEvent($row, $event, $environment);
+        $activeMode = $this->activeMode($gatewayParams);
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeMode)) {
+            $this->recordEnvironmentMismatch($event, $environment, $activeMode, $gatewayParams, $fromCron, $mismatchOutcome);
+            return false;
+        }
         // Deleted invoices cannot receive money and need no database payment lock.
         // Run the non-dying getInvoice() check on BOTH webhook and cron paths before checkInvoiceId().
         if (count($this->whmcs->getInvoice((int) $row['whmcs_invoice_id'])) === 0) {
@@ -251,20 +265,26 @@ final class CallbackProcessor
             );
             return false;
         }
-        return $this->whmcs->withInvoiceLock((int) $row['whmcs_invoice_id'], function () use ($event, $environment, $row, $gatewayParams, $reverseVerify, $fromCron) {
+        return $this->whmcs->withInvoiceLock((int) $row['whmcs_invoice_id'], function () use ($event, $environment, $row, $gatewayParams, $reverseVerify, $fromCron, &$mismatchOutcome) {
             $fresh = $this->invoiceStore->findByExternalOrderId($event->externalOrderId());
             if (!is_array($fresh) || (int) $fresh['whmcs_invoice_id'] !== (int) $row['whmcs_invoice_id']) {
                 throw new \RuntimeException('Paymos invoice snapshot changed while acquiring its lock.');
             }
-            return $this->applyLockedEventToWhmcs($event, $environment, $fresh, $gatewayParams, $reverseVerify, $fromCron);
+            return $this->applyLockedEventToWhmcs($event, $environment, $fresh, $gatewayParams, $reverseVerify, $fromCron, $mismatchOutcome);
         });
     }
 
-    private function applyLockedEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron)
+    private function applyLockedEventToWhmcs(WebhookEvent $event, $environment, array $row, array $gatewayParams, $reverseVerify, $fromCron, &$mismatchOutcome = null)
     {
         $gatewayName = $this->gatewayName($gatewayParams);
         $whmcsInvoiceId = (int) $row['whmcs_invoice_id'];
         $this->assertRowMatchesEvent($row, $event, $environment);
+
+        $activeMode = $this->activeMode($gatewayParams);
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $activeMode)) {
+            $this->recordEnvironmentMismatch($event, $environment, $activeMode, $gatewayParams, $fromCron, $mismatchOutcome);
+            return false;
+        }
 
         // getInvoice() is empty only on "Invoice ID Not Found"; any other
         // failure throws, and the callback/reconciler leaves the row for retry.
@@ -574,18 +594,57 @@ final class CallbackProcessor
     {
         $payload = $event->toArray();
         $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
-        if (!array_key_exists('is_test', $data) || !is_bool($data['is_test'])) {
-            throw new \RuntimeException('Paymos webhook payload is missing a boolean is_test flag.');
+        $isTest = array_key_exists('is_test', $data) ? $data['is_test'] : null;
+        if (!EnvironmentGuard::matchesIsTest($isTest, $environment)) {
+            throw new \RuntimeException('Paymos webhook payload is_test does not match verified environment.');
         }
-        $isTest = $data['is_test'];
+    }
 
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
+    /**
+     * @param array<string, mixed> $gatewayParams
+     */
+    private function activeMode(array $gatewayParams): string
+    {
+        $mode = isset($gatewayParams['mode']) && is_scalar($gatewayParams['mode'])
+            ? trim((string) $gatewayParams['mode'])
+            : '';
+        if ($mode === '') {
+            return EnvironmentGuard::SANDBOX;
         }
 
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+        return EnvironmentGuard::normalize($mode);
+    }
+
+    /**
+     * @param array<string, mixed> $gatewayParams
+     * @param bool $fromCron
+     * @param string|null $mismatchOutcome
+     */
+    private function recordEnvironmentMismatch(
+        WebhookEvent $event,
+        $environment,
+        string $activeMode,
+        array $gatewayParams,
+        $fromCron,
+        &$mismatchOutcome = null
+    ): void {
+        $gatewayName = $this->gatewayName($gatewayParams);
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+        $note = EnvironmentGuard::mismatchNote($event->invoiceId(), $environment, $activeMode);
+        $isSettlement = ($action === StatusMapper::ACTION_PAYMENT_COMPLETE);
+        $mismatchOutcome = $isSettlement ? 'manual_review' : 'ignored';
+        $prefix = $isSettlement
+            ? 'Manual review (environment_mismatch): '
+            : 'Ignored (environment_mismatch): ';
+        if ($fromCron) {
+            $prefix = 'Reconcile: ' . $prefix;
         }
+
+        $payload = $event->toArray();
+        $payload['reason'] = 'environment_mismatch';
+        $payload['attempt_environment'] = EnvironmentGuard::normalize($environment);
+        $payload['active_environment'] = EnvironmentGuard::normalize($activeMode);
+        $this->whmcs->logTransaction($gatewayName, $payload, $prefix . $note);
     }
 
     /**

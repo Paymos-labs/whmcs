@@ -146,10 +146,15 @@ final class GatewayLink
             }
 
             // invoice.paid_late marks the row its event names, which may be an older
-            // generation than the latest row: any marked row blocks the invoice.
-            $paidLate = is_array($existing) && !empty($existing['paid_late_noted'])
+            // generation than the latest row: any marked row in the active environment
+            // blocks the invoice, while historical rows from the opposite environment do not.
+            $activeEnvironment = $config->environment();
+            $paidLate = is_array($existing)
+                && isset($existing['environment'])
+                && (string) $existing['environment'] === $activeEnvironment
+                && !empty($existing['paid_late_noted'])
                 ? $existing
-                : $this->store->findPaidLateByWhmcsInvoiceId($invoiceId);
+                : $this->store->findPaidLateByWhmcsInvoiceId($invoiceId, $activeEnvironment);
             if (is_array($paidLate)) {
                 $this->blockPaidLate($paidLate, 'Paymos invoice was paid late and requires manual review.');
             }
@@ -703,13 +708,14 @@ final class GatewayLink
      */
     private function closeBeforeReplacing(array $row, Config $config)
     {
-        if (!empty($row['paid_late_noted'])) {
+        $sameEnvironment = isset($row['environment']) && (string) $row['environment'] === $config->environment();
+        if ($sameEnvironment && !empty($row['paid_late_noted'])) {
             $this->blockPaidLate($row, 'Paymos invoice was paid late and requires manual review.');
         }
 
         $environment = (string) $row['environment'];
         $recorded = isset($row['status']) ? (string) $row['status'] : '';
-        if (self::endedUnpaid($recorded)) {
+        if ($sameEnvironment && self::endedUnpaid($recorded)) {
             // The SDK closes a row recorded as ended unpaid without a request.
             // A payment that arrived after that is known to the server
             // (paid_late_at) before invoice.paid_late reaches the callback.
@@ -789,7 +795,9 @@ final class GatewayLink
                 ? (string) $observed->invoice['paid_late_at']
                 : '1';
             $this->store->save($row);
-            $this->blockPaidLate($row, 'Paymos invoice was paid late and requires manual review.');
+            if ($sameEnvironment) {
+                $this->blockPaidLate($row, 'Paymos invoice was paid late and requires manual review.');
+            }
         }
 
         if ($result->isClosed()) {

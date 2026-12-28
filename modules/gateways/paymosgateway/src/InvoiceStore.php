@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PaymosWhmcs;
 
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 
 final class InvoiceStore implements InvoiceStoreInterface
@@ -58,17 +59,28 @@ final class InvoiceStore implements InvoiceStoreInterface
         return $this->toArray($row);
     }
 
-    public function findPaidLateByWhmcsInvoiceId($invoiceId)
+    public function findPaidLateByWhmcsInvoiceId($invoiceId, ?string $environment = null)
     {
         if (!$this->hasCapsule()) {
-            return $this->fallback()->findPaidLateByWhmcsInvoiceId($invoiceId);
+            return $this->fallback()->findPaidLateByWhmcsInvoiceId($invoiceId, $environment);
+        }
+
+        $normalizedEnvironment = null;
+        if ($environment !== null) {
+            $normalizedEnvironment = EnvironmentGuard::normalize($environment);
+            if ($normalizedEnvironment === '') {
+                return null;
+            }
         }
 
         $query = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
             ->where('whmcs_invoice_id', (int) $invoiceId)
             ->whereNotNull('paid_late_noted')
-            ->where('paid_late_noted', '<>', '')
-            ->orderBy('id', 'desc');
+            ->where('paid_late_noted', '<>', '');
+        if ($normalizedEnvironment !== null) {
+            $query->where('environment', $normalizedEnvironment);
+        }
+        $query->orderBy('id', 'desc');
         if (method_exists($query, 'useWritePdo')) {
             $query->useWritePdo();
         }

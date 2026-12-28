@@ -13,11 +13,14 @@ interface InvoiceStoreInterface
 
     /**
      * A row of the WHMCS invoice, of any generation, that carries the
-     * paid-late marker.
+     * paid-late marker. When $environment is provided, only rows belonging
+     * to that environment ('sandbox' or 'live') are considered.
      *
+     * @param int|string $invoiceId
+     * @param string|null $environment
      * @return array<string, mixed>|null
      */
-    public function findPaidLateByWhmcsInvoiceId($invoiceId);
+    public function findPaidLateByWhmcsInvoiceId($invoiceId, ?string $environment = null);
 
     /**
      * @return array<string, mixed>|null
