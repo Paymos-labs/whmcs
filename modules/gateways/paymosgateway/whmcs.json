@@ -2,7 +2,7 @@
   "schema": "1.0",
   "type": "whmcs-gateways",
   "name": "paymosgateway",
-  "version": "1.8.11",
+  "version": "1.8.12",
   "license": "MIT",
   "category": "payments",
   "description": {

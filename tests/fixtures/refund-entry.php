@@ -182,13 +182,14 @@ namespace {
         Config::resetForTests();
     }
 
-    function refund_entry_callback($id, array $data, ?InMemoryEventStore $events = null)
+    function refund_entry_callback($id, array $data, ?InMemoryEventStore $events = null, &$whmcsOut = null, ?InMemoryInvoiceStore $invoiceStore = null)
     {
         $events = $events ?: new InMemoryEventStore();
         $whmcs = new FakeWhmcsAdapter();
+        $whmcsOut = $whmcs;
         $body = json_encode(array('event_id' => $id, 'event_type' => 'withdrawal.completed',
             'version' => 1, 'occurred_at' => time(), 'data' => $data));
-        $processor = new CallbackProcessor($whmcs, new InMemoryInvoiceStore(), $events);
+        $processor = new CallbackProcessor($whmcs, $invoiceStore ?: new InMemoryInvoiceStore(), $events);
         $result = $processor->handle($body, whmcs_signed_header('whsec_entry', $body, time()), $GLOBALS['refund_gateway_params']);
         assertSameValue(0, count($whmcs->payments), 'refund delivery must not record an invoice payment.');
         return $result;
@@ -237,14 +238,32 @@ namespace {
         $data = array('type' => 'refund', 'withdrawal_id' => 'wd_external', 'invoice_id' => 'inv_123', 'project_id' => 'prj_123',
             'is_test' => true, 'external_order_id' => 'foreign_refund', 'mode' => 'full');
         $events = new InMemoryEventStore();
-        $first = refund_entry_callback('evt_unbound', $data, $events);
-        $second = refund_entry_callback('evt_unbound', $data, $events);
-        assertSameValue(409, $first->statusCode(), 'unbound delivery requires manual review.');
-        assertSameValue(409, $second->statusCode(), 'unbound delivery is released for retry.');
-        assertFalseValue($second->isDuplicate(), 'unbound event must not be committed.');
+        $invoices = new InMemoryInvoiceStore();
+        $invoices->save($f->native->snapshot['mapping']);
+        $firstWhmcs = null;
+        $first = refund_entry_callback('evt_unbound', $data, $events, $firstWhmcs, $invoices);
+        $secondWhmcs = null;
+        $second = refund_entry_callback('evt_unbound', $data, $events, $secondWhmcs, $invoices);
+        assertSameValue(200, $first->statusCode(), 'Dashboard refund without local intent acknowledges cleanly (200 OK).');
+        assertSameValue(200, $second->statusCode(), 'Committed Dashboard refund redelivery returns 200 OK.');
+        assertTrueValue($second->isDuplicate(), 'Dashboard refund event must be committed so redeliveries deduplicate.');
+        assertSameValue(1, count($firstWhmcs->logs), 'Dashboard refund writes one audit log entry.');
+        assertContainsValue('[paymos-dashboard-refund:wd_external]', $firstWhmcs->logs[0]['status'], 'Audit log must include Dashboard refund marker.');
+        assertContainsValue('#42', $firstWhmcs->logs[0]['status'], 'Audit log must identify the local WHMCS invoice when present.');
         assertSameValue(0, count($f->server->requests), 'unbound delivery performs no HTTP.');
         assertSameValue(0, count($f->db->intents), 'unbound delivery cannot create an intent.');
         assertSameValue(0, count($f->native->commands), 'unbound delivery cannot initiate native money.');
+
+        $badEnvEvents = new InMemoryEventStore();
+        $badEnv = $data;
+        $badEnv['is_test'] = false;
+        assertSameValue(400, refund_entry_callback('evt_unbound_bad_env', $badEnv, $badEnvEvents)->statusCode(), 'mismatched is_test must fail closed with 400.');
+        assertSameValue(400, refund_entry_callback('evt_unbound_bad_env', $badEnv, $badEnvEvents)->statusCode(), 'rejected mismatch must not commit dedup.');
+
+        $badId = $data;
+        $badId['withdrawal_id'] = '../bad id';
+        assertSameValue(400, refund_entry_callback('evt_unbound_bad_id', $badId)->statusCode(), 'malformed withdrawal_id must fail closed with 400.');
+
         $ordinary = refund_entry_callback('evt_payout', array('type' => 'ordinary', 'withdrawal_id' => 'wd_payout', 'is_test' => true));
         assertSameValue(200, $ordinary->statusCode(), 'ordinary payouts retain their existing ignored behavior.');
     } elseif ($scenario === 'lifecycle') {

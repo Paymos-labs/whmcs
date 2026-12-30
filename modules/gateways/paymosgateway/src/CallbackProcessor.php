@@ -32,16 +32,27 @@ final class CallbackProcessor
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var RefundAdapter|callable|null */
+    private $refundAdapter;
+
+    /**
+     * @param RefundAdapter|callable|null $refundAdapter
+     */
     public function __construct(
         WhmcsAdapterInterface $whmcs,
         InvoiceStoreInterface $invoiceStore,
         EventStoreInterface $eventStore,
-        ?callable $clientFactory = null
+        ?callable $clientFactory = null,
+        $refundAdapter = null
     ) {
+        if ($refundAdapter !== null && !($refundAdapter instanceof RefundAdapter) && !is_callable($refundAdapter)) {
+            throw new \InvalidArgumentException('Refund adapter must be a RefundAdapter, callable factory, or null.');
+        }
         $this->whmcs = $whmcs;
         $this->invoiceStore = $invoiceStore;
         $this->eventStore = $eventStore;
         $this->clientFactory = $clientFactory;
+        $this->refundAdapter = $refundAdapter;
     }
 
     /**
@@ -121,12 +132,10 @@ final class CallbackProcessor
             $event = $verified->event();
 
             $data = $event->toArray()['data'] ?? array();
-            if (strpos($event->type(), 'withdrawal.') === 0 && is_array($data)
+            if (strpos(strtolower($event->type()), 'withdrawal.') === 0 && is_array($data)
                 && (($data['type'] ?? '') === 'refund' || !empty($data['invoice_id']))) {
                 $refundDelivery = true;
-                $store = new RefundIntentStore();
-                $store->install();
-                (new RefundAdapter($gatewayParams, $store, $this->clientFactory))->callback($event, $environment);
+                $this->resolveRefundAdapter($gatewayParams)->callback($event, $environment);
                 $this->commitEvent();
                 return new CallbackResult(200, 'OK');
             }
@@ -181,10 +190,6 @@ final class CallbackProcessor
             return new CallbackResult(500, 'Configuration error');
         } catch (\RuntimeException $e) {
             $this->releaseEvent();
-            if ($e->getMessage() === 'refund_unbound_review') {
-                $this->whmcs->logTransaction($this->gatewayName($gatewayParams), array('error' => $e->getMessage()), 'Refund webhook not applied: no matching refund in WHMCS');
-                return new CallbackResult(409, 'No matching refund');
-            }
             $this->whmcs->logTransaction($this->gatewayName($gatewayParams), array('error' => $e->getMessage()), 'Error');
             return new CallbackResult(400, 'Processing failed');
         } catch (\Throwable $e) {
@@ -192,6 +197,37 @@ final class CallbackProcessor
             $this->whmcs->logTransaction($this->gatewayName($gatewayParams), array('error' => $e->getMessage()), 'Internal error');
             return new CallbackResult(500, 'Processing failed');
         }
+    }
+
+    /**
+     * @param array<string, mixed> $gatewayParams
+     */
+    private function resolveRefundAdapter(array $gatewayParams): RefundAdapter
+    {
+        if ($this->refundAdapter instanceof RefundAdapter) {
+            return $this->refundAdapter;
+        }
+        if (is_callable($this->refundAdapter)) {
+            $resolved = call_user_func($this->refundAdapter, $gatewayParams, $this->whmcs, $this->invoiceStore);
+            if (!($resolved instanceof RefundAdapter)) {
+                throw new \RuntimeException('refund_adapter_unavailable');
+            }
+            $this->refundAdapter = $resolved;
+            return $resolved;
+        }
+
+        $store = new RefundIntentStore();
+        $store->install();
+        return new RefundAdapter(
+            $gatewayParams,
+            $store,
+            $this->clientFactory,
+            null,
+            null,
+            null,
+            $this->whmcs,
+            $this->invoiceStore
+        );
     }
 
     /**

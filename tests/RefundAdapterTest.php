@@ -1300,6 +1300,85 @@ function test_whmcs_refund_store_lock_matches_adapter_and_install_avoids_redunda
     assertSameValue(1, $f->db->createTableCalls, 'second install() on same PDO is memoized.');
 }
 
+function test_whmcs_refund_dashboard_callback_records_idempotent_audit_note_without_money_and_rejects_bad_scope()
+{
+    $f = whmcs_refund_fixture();
+    $whmcs = new FakeWhmcsAdapter();
+    $invoices = new PaymosWhmcs\InMemoryInvoiceStore();
+    $invoices->save($f->native->snapshot['mapping']);
+    $adapter = new RefundAdapter(
+        array('paymentmethod' => 'paymosgateway', 'mode' => 'sandbox'),
+        $f->store,
+        static function () { throw new RuntimeException('Dashboard refund must not make HTTP calls.'); },
+        $f->native,
+        static function () use ($f) { return (array) $f->config; },
+        static function () {},
+        $whmcs,
+        $invoices
+    );
+
+    $wire = array(
+        'type' => 'refund',
+        'withdrawal_id' => 'wd_dash_unit_1',
+        'invoice_id' => 'inv_123',
+        'project_id' => 'prj_123',
+        'is_test' => true,
+        'status' => 'created',
+        'external_order_id' => 'dashboard_foreign_ext',
+    );
+    $adapter->callback(new WebhookEvent(array('event_id' => 'evt_d_1', 'event_type' => 'withdrawal.created', 'data' => $wire)), 'sandbox');
+    $wire['status'] = 'completed';
+    $adapter->callback(new WebhookEvent(array('event_id' => 'evt_d_2', 'event_type' => 'withdrawal.completed', 'data' => $wire)), 'sandbox');
+
+    assertSameValue(1, count($whmcs->logs), 'Dashboard refund must write exactly one idempotent audit log per withdrawal_id.');
+    assertContainsValue('[paymos-dashboard-refund:wd_dash_unit_1]', $whmcs->logs[0]['status'], 'Audit log must carry withdrawal marker.');
+    assertContainsValue('#42', $whmcs->logs[0]['status'], 'Audit log must reference local WHMCS invoice #42.');
+    assertSameValue(42, $whmcs->logs[0]['data']['whmcs_invoice_id'], 'Audit payload must record whmcs_invoice_id.');
+    assertSameValue(0, count($whmcs->payments), 'Dashboard refund must never call addInvoicePayment.');
+    assertSameValue(0, count($f->native->commands), 'Dashboard refund must never invoke native money commands.');
+    assertSameValue(0, count($f->db->intents), 'Dashboard refund must never create a local RefundIntent.');
+
+    // Cross-process persistence via tblgatewaylog deduplicates across a fresh RefundAdapter instance.
+    if (class_exists('FakeWhmcsCapsuleState')) {
+        FakeWhmcsCapsuleState::$tables['tblgatewaylog'] = array(
+            '1' => array(
+                'id' => 1,
+                'gateway' => 'paymosgateway',
+                'result' => $whmcs->logs[0]['status'],
+            ),
+        );
+        $secondWhmcs = new FakeWhmcsAdapter();
+        $secondAdapter = new RefundAdapter(
+            array('paymentmethod' => 'paymosgateway', 'mode' => 'sandbox'),
+            $f->store,
+            static function () { throw new RuntimeException('No HTTP.'); },
+            $f->native,
+            static function () use ($f) { return (array) $f->config; },
+            static function () {},
+            $secondWhmcs,
+            $invoices
+        );
+        $secondAdapter->callback(new WebhookEvent(array('event_id' => 'evt_d_3', 'event_type' => 'withdrawal.completed', 'data' => $wire)), 'sandbox');
+        assertSameValue(0, count($secondWhmcs->logs), 'Existing tblgatewaylog audit note must prevent duplicate logs across instances.');
+    }
+
+    // Bad is_test, wrong project_id, and malformed IDs fail closed.
+    $badEnv = $wire; $badEnv['is_test'] = false;
+    whmcs_refund_throws(static function () use ($adapter, $badEnv) {
+        $adapter->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badEnv)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+
+    $badProject = $wire; $badProject['project_id'] = 'prj_other';
+    whmcs_refund_throws(static function () use ($adapter, $badProject) {
+        $adapter->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badProject)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+
+    $badId = $wire; $badId['withdrawal_id'] = 'bad/id with spaces';
+    whmcs_refund_throws(static function () use ($adapter, $badId) {
+        $adapter->callback(new WebhookEvent(array('event_type' => 'withdrawal.completed', 'data' => $badId)), 'sandbox');
+    }, 'refund_callback_scope_conflict');
+}
+
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     $count = 0;
     foreach (get_defined_functions()['user'] as $function) {

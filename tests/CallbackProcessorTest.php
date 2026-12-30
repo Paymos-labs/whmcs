@@ -1052,3 +1052,74 @@ function test_whmcs_callback_rejects_non_boolean_is_test_values()
         assertSameValue(0, count($adapter->payments), $label . ': non-boolean is_test must never book payment.');
     }
 }
+
+function test_whmcs_callback_accepts_dashboard_refund_with_200_dedup_and_idempotent_audit_note()
+{
+    $f = whmcs_refund_fixture();
+    $store = whmcs_store_with_invoice();
+    $adapter = new FakeWhmcsAdapter();
+    $events = new InMemoryEventStore();
+    $params = whmcs_gateway_params();
+    $refundAdapter = new PaymosWhmcs\RefundAdapter(
+        $params,
+        $f->store,
+        static function () { throw new RuntimeException('Dashboard refund must not make HTTP calls.'); },
+        $f->native,
+        static function () use ($f) { return (array) $f->config; },
+        static function () {},
+        $adapter,
+        $store
+    );
+    $processor = new CallbackProcessor($adapter, $store, $events, null, $refundAdapter);
+
+    $payload = array(
+        'event_id' => 'evt_whmcs_dash_refund_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'type' => 'refund',
+            'withdrawal_id' => 'wd_dash_whmcs_1',
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'is_test' => true,
+            'status' => 'completed',
+            'external_order_id' => 'dashboard_foreign_whmcs',
+        ),
+    );
+    $body = json_encode($payload);
+    $sig = whmcs_signed_header('whsec_sandbox', $body, time());
+
+    $first = $processor->handle($body, $sig, $params);
+    assertSameValue(200, $first->statusCode(), 'Dashboard refund without local intent must return HTTP 200 OK instead of 409.');
+    assertFalseValue($first->isDuplicate(), 'First Dashboard refund delivery is not a duplicate.');
+    assertSameValue(0, count($adapter->payments), 'Dashboard refund must not record invoice payment.');
+    assertSameValue(0, count($f->native->commands), 'Dashboard refund must not invoke native money commands.');
+    assertSameValue(0, count($f->db->intents), 'Dashboard refund must not create a local refund intent.');
+    assertSameValue(1, count($adapter->logs), 'Dashboard refund must log one audit entry.');
+    assertContainsValue('[paymos-dashboard-refund:wd_dash_whmcs_1]', $adapter->logs[0]['status'], 'Audit log must include Dashboard refund marker.');
+    assertContainsValue('#42', $adapter->logs[0]['status'], 'Audit log must identify WHMCS invoice #42.');
+
+    $second = $processor->handle($body, $sig, $params);
+    assertSameValue(200, $second->statusCode(), 'Replayed Dashboard refund must return HTTP 200 OK.');
+    assertTrueValue($second->isDuplicate(), 'Replayed Dashboard refund must be deduplicated as committed.');
+    assertSameValue(2, count($adapter->logs), 'Only the standard Duplicate log entry is appended on replay.');
+    assertSameValue('Duplicate', $adapter->logs[1]['status'], 'Second log is standard duplicate marker.');
+
+    // Distinct event for same withdrawal_id also returns 200 without duplicating the audit note.
+    $payload['event_id'] = 'evt_whmcs_dash_refund_2';
+    $payload['event_type'] = 'withdrawal.processing';
+    $body2 = json_encode($payload);
+    $third = $processor->handle($body2, whmcs_signed_header('whsec_sandbox', $body2, time()), $params);
+    assertSameValue(200, $third->statusCode(), 'Distinct event for same withdrawal_id returns HTTP 200 OK.');
+    assertSameValue(2, count($adapter->logs), 'Audit note must be idempotent per withdrawal_id across event types.');
+
+    // Mismatched is_test fails closed with 400 and does not commit dedup.
+    $badEnv = $payload;
+    $badEnv['event_id'] = 'evt_whmcs_dash_bad_env';
+    $badEnv['data']['is_test'] = false;
+    $badEnvBody = json_encode($badEnv);
+    $badEnvSig = whmcs_signed_header('whsec_sandbox', $badEnvBody, time());
+    assertSameValue(400, $processor->handle($badEnvBody, $badEnvSig, $params)->statusCode(), 'Mismatched is_test must fail closed with 400.');
+    assertSameValue(400, $processor->handle($badEnvBody, $badEnvSig, $params)->statusCode(), 'Rejected mismatch must not commit dedup.');
+}

@@ -6,6 +6,7 @@ namespace PaymosWhmcs;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\NativeProjectionResult;
 use Paymos\Plugin\NativeRefundProjectorInterface;
 use Paymos\Plugin\RefundCoordinator;
@@ -81,6 +82,12 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     private $native;
     private $configProvider;
     private $authorize;
+    /** @var WhmcsAdapterInterface|null */
+    private $whmcs;
+    /** @var InvoiceStoreInterface|null */
+    private $invoiceStore;
+    /** @var array<string, bool> */
+    private $recordedDashboardRefunds = array();
 
     public static function publicReason(\Throwable $error): string
     {
@@ -92,7 +99,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     }
 
     public function __construct(array $params, ?RefundIntentStore $store = null, ?callable $clientFactory = null,
-        ?callable $native = null, ?callable $configProvider = null, ?callable $authorize = null)
+        ?callable $native = null, ?callable $configProvider = null, ?callable $authorize = null,
+        ?WhmcsAdapterInterface $whmcs = null, ?InvoiceStoreInterface $invoiceStore = null)
     {
         $this->params = $params;
         $this->store = $store ?: new RefundIntentStore();
@@ -105,6 +113,8 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             return CredentialStore::refundConfig($environment);
         };
         $this->authorize = $authorize ?: array(self::class, 'authorizeAdmin');
+        $this->whmcs = $whmcs;
+        $this->invoiceStore = $invoiceStore;
     }
 
     public static function authorizeAdmin()
@@ -424,12 +434,15 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         if (($wire['type'] ?? '') !== 'refund' || !isset($wire['withdrawal_id'], $wire['invoice_id'], $wire['project_id'], $wire['is_test'])) {
             throw new \RuntimeException('refund_callback_scope_missing');
         }
-        $intent = $this->store->findByWithdrawalId((string) $wire['withdrawal_id']);
+        $intent = is_string($wire['withdrawal_id']) ? $this->store->findByWithdrawalId($wire['withdrawal_id']) : null;
         if ($intent === null && isset($wire['external_order_id']) && is_string($wire['external_order_id'])) {
             $intent = $this->store->findByExternalId($wire['external_order_id']);
         }
-        if ($intent === null) { throw new \RuntimeException('refund_unbound_review'); }
-        if ($intent->environment() !== $environment || $wire['is_test'] !== ($environment === 'sandbox')
+        if ($intent === null) {
+            $this->handleDashboardRefundCallback($event, $wire, $environment);
+            return;
+        }
+        if ($intent->environment() !== $environment || !EnvironmentGuard::matchesIsTest($wire['is_test'], $environment)
             || $wire['invoice_id'] !== $intent->invoiceId() || $wire['project_id'] !== $intent->projectId()
             || (isset($wire['mode']) && $wire['mode'] !== $intent->mode())
             || (isset($wire['refund_mode']) && $wire['refund_mode'] !== $intent->mode())
@@ -438,6 +451,212 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         // Binding and money come exclusively from the coordinator's signed GETs.
         $this->reconcile($intent->operationId());
+    }
+
+    /**
+     * D8-08: Refunds initiated directly in Paymos Dashboard have no local
+     * RefundIntent. Verify strict environment/ID/project scope, record one
+     * idempotent audit note without moving money, and return cleanly so the
+     * webhook commits with HTTP 200 OK.
+     *
+     * @param array<string, mixed> $wire
+     */
+    private function handleDashboardRefundCallback(WebhookEvent $event, array $wire, string $environment): void
+    {
+        $normalizedEnv = EnvironmentGuard::normalize($environment);
+        if ($normalizedEnv === ''
+            || !EnvironmentGuard::matchesIsTest($wire['is_test'], $normalizedEnv)
+            || !self::isValidIdentifier($wire['withdrawal_id'])
+            || !self::isValidIdentifier($wire['invoice_id'])
+            || !self::isValidIdentifier($wire['project_id'])) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
+        }
+
+        $withdrawalId = (string) $wire['withdrawal_id'];
+        $invoiceId = (string) $wire['invoice_id'];
+        $projectId = (string) $wire['project_id'];
+
+        $configuredProjectId = $this->configuredProjectIdForDashboardRefund($normalizedEnv);
+        if ($configuredProjectId !== '' && $configuredProjectId !== $projectId) {
+            throw new \RuntimeException('refund_callback_scope_conflict');
+        }
+
+        $invoiceRow = $this->findLocalInvoiceRowForDashboardRefund($invoiceId, $normalizedEnv, $projectId, $wire);
+        $whmcsInvoiceId = null;
+        if ($invoiceRow !== null && isset($invoiceRow['whmcs_invoice_id']) && (int) $invoiceRow['whmcs_invoice_id'] > 0) {
+            $candidateId = (int) $invoiceRow['whmcs_invoice_id'];
+            $latest = $this->invoiceStore !== null ? $this->invoiceStore->findByWhmcsInvoiceId($candidateId) : null;
+            if ($latest === null || EnvironmentGuard::normalize($latest['environment'] ?? '') === $normalizedEnv) {
+                $whmcsInvoiceId = $candidateId;
+            }
+        }
+
+        $auditKey = $normalizedEnv . ':' . $projectId . ':' . $withdrawalId;
+        if (isset($this->recordedDashboardRefunds[$auditKey])) {
+            return;
+        }
+
+        $marker = '[paymos-dashboard-refund:' . $withdrawalId . ']';
+        $gatewayName = $this->gatewayName();
+        $auditStatus = $whmcsInvoiceId !== null
+            ? 'Paymos Dashboard refund recorded for WHMCS invoice #' . $whmcsInvoiceId
+                . ' (Paymos invoice ' . $invoiceId . ', ' . $normalizedEnv . '; manual review if needed) ' . $marker
+            : 'Paymos Dashboard refund recorded (Paymos invoice ' . $invoiceId . ', ' . $normalizedEnv
+                . '; no local refund intent) ' . $marker;
+
+        if ($this->hasGatewayAuditNote($gatewayName, $auditStatus)) {
+            $this->recordedDashboardRefunds[$auditKey] = true;
+            return;
+        }
+
+        $auditData = array(
+            'event_id' => $event->id(),
+            'event_type' => $event->type(),
+            'withdrawal_id' => $withdrawalId,
+            'invoice_id' => $invoiceId,
+            'project_id' => $projectId,
+            'environment' => $normalizedEnv,
+            'whmcs_invoice_id' => $whmcsInvoiceId,
+            'status' => isset($wire['status']) && is_scalar($wire['status']) ? (string) $wire['status'] : '',
+            'marker' => $marker,
+        );
+
+        if ($this->whmcs !== null) {
+            $this->whmcs->logTransaction($gatewayName, $auditData, $auditStatus);
+        } elseif (function_exists('logTransaction')) {
+            logTransaction($gatewayName, $auditData, $auditStatus);
+        }
+        $this->recordedDashboardRefunds[$auditKey] = true;
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function isValidIdentifier($value): bool
+    {
+        return is_string($value) && preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $value) === 1;
+    }
+
+    private function configuredProjectIdForDashboardRefund(string $environment): string
+    {
+        try {
+            $refundCfg = call_user_func($this->configProvider, $environment);
+            if (is_array($refundCfg) && isset($refundCfg['project_id']) && is_string($refundCfg['project_id'])) {
+                $trimmed = trim($refundCfg['project_id']);
+                if ($trimmed !== '') {
+                    return $trimmed;
+                }
+            }
+        } catch (\Throwable $error) {
+            // Fall through to gateway config lookup.
+        }
+
+        try {
+            $projectId = trim((string) Config::fromParamsForAnyEnvironment($this->params)->projectIdForEnvironment($environment));
+            if ($projectId !== '') {
+                return $projectId;
+            }
+        } catch (\Throwable $error) {
+            // No configured project id available in this context.
+        }
+
+        return '';
+    }
+
+    private function gatewayName(): string
+    {
+        if (isset($this->params['paymentmethod']) && is_scalar($this->params['paymentmethod'])) {
+            $trimmed = trim((string) $this->params['paymentmethod']);
+            if ($trimmed !== '') {
+                return $trimmed;
+            }
+        }
+        return 'paymosgateway';
+    }
+
+    private function hasGatewayAuditNote(string $gatewayName, string $auditStatus): bool
+    {
+        if (!class_exists('\\WHMCS\\Database\\Capsule')) {
+            return false;
+        }
+        try {
+            $row = \WHMCS\Database\Capsule::table('tblgatewaylog')
+                ->where('gateway', $gatewayName)
+                ->where('result', $auditStatus)
+                ->first();
+            return $row !== null;
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function invoiceRowMatchesDashboardRefund(array $row, string $invoiceId, string $environment, string $projectId): bool
+    {
+        return (string) ($row['paymos_invoice_id'] ?? '') === $invoiceId
+            && EnvironmentGuard::normalize($row['environment'] ?? '') === $environment
+            && (string) ($row['project_id'] ?? '') === $projectId;
+    }
+
+    /**
+     * @param array<string, mixed> $wire
+     * @return array<string, mixed>|null
+     */
+    private function findLocalInvoiceRowForDashboardRefund(string $invoiceId, string $environment, string $projectId, array $wire): ?array
+    {
+        if ($this->invoiceStore === null) {
+            return null;
+        }
+
+        if (isset($wire['external_order_id']) && is_string($wire['external_order_id']) && $wire['external_order_id'] !== '') {
+            $candidate = $this->invoiceStore->findByExternalOrderId($wire['external_order_id']);
+            if (is_array($candidate) && $this->invoiceRowMatchesDashboardRefund($candidate, $invoiceId, $environment, $projectId)) {
+                return $candidate;
+            }
+        }
+
+        if ($this->invoiceStore instanceof InMemoryInvoiceStore) {
+            $prop = new \ReflectionProperty(InMemoryInvoiceStore::class, 'rowsByExternalOrderId');
+            if (\PHP_VERSION_ID < 80100) {
+                $prop->setAccessible(true);
+            }
+            $rows = $prop->getValue($this->invoiceStore);
+            if (is_array($rows)) {
+                $values = array_values($rows);
+                for ($i = count($values) - 1; $i >= 0; $i--) {
+                    if (is_array($values[$i]) && $this->invoiceRowMatchesDashboardRefund($values[$i], $invoiceId, $environment, $projectId)) {
+                        return $values[$i];
+                    }
+                }
+            }
+            return null;
+        }
+
+        if ($this->invoiceStore instanceof InvoiceStore && class_exists('\\WHMCS\\Database\\Capsule')) {
+            try {
+                $query = \WHMCS\Database\Capsule::table(Migrations::INVOICES_TABLE)
+                    ->where('paymos_invoice_id', $invoiceId)
+                    ->where('environment', $environment)
+                    ->where('project_id', $projectId)
+                    ->orderBy('id', 'desc');
+                if (method_exists($query, 'useWritePdo')) {
+                    $query->useWritePdo();
+                }
+                $row = $query->first();
+                if (is_array($row)) {
+                    return $row;
+                }
+                if (is_object($row)) {
+                    return get_object_vars($row);
+                }
+            } catch (\Throwable $error) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     public function run(?int $now = null, int $budget = self::MAX_INTENTS_PER_RUN): int
